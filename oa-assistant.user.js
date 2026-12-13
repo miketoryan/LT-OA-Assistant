@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · 只读检查
 // @namespace    oa-local-probe
-// @version      0.5.5
+// @version      0.5.6
 // @description  自动遍历当前待办页的发票详情、核验并汇总报告，不填写或提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -519,20 +519,24 @@ function createAttachmentAudit(env) {
     }catch{}
     return false;
   }
+  const fieldSelector='td,th,label,span,div,p';
+  const payerAliases=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人'];
   function fieldCells(d,aliases) {
-    const nodes=[...d.querySelectorAll('td,th,label,span')].filter(e=>!e.closest('#oa-mobile-readonly-probe')&&!hiddenField(e));
+    const all=[...d.querySelectorAll(fieldSelector)].filter(e=>!e.closest('#oa-mobile-readonly-probe'));
+    const nodes=all.filter(e=>!hiddenField(e));
     const exact=e=>aliases.includes(labelText(e));
-    const partial=e=>{const t=labelText(e);return t.length<=60&&aliases.some(a=>t.includes(a));};
+    const partial=e=>{const t=labelText(e);return t.length<=40&&aliases.some(a=>a.length>=4&&t.includes(a));};
     function find(match) {
       return [...new Set(nodes.filter(e=>match(e)&&
-        ![...e.querySelectorAll('td,th,label,span')].some(c=>!hiddenField(c)&&match(c)))
+        ![...e.querySelectorAll(fieldSelector)].some(c=>!hiddenField(c)&&match(c)))
         .map(e=>e.closest('td,th')||e))];
     }
     const strict=find(exact);
     const cells=strict.length?strict:find(partial);
     const values=[...new Set(cells.map(cell=>controls(cell).length?cell:cell.nextElementSibling)
       .filter(e=>e&&!hiddenField(e)))];
-    return {values,mode:strict.length?'精确标签':'兼容标签',count:cells.length};
+    const hiddenCount=all.filter(e=>hiddenField(e)&&exact(e)).length;
+    return {values,mode:strict.length?'精确标签':'兼容标签',count:cells.length,hiddenCount};
   }
   function labelCell(d,aliases) {
     const f=fieldCells(d,aliases);
@@ -540,7 +544,7 @@ function createAttachmentAudit(env) {
     return f.values[0];
   }
   function payerField(d) {
-    const aliases=['付款方名称','付款单位名称','购买方名称'];
+    const aliases=payerAliases;
     const f=fieldCells(d,aliases);
     const values=f.values.map(cell=>{
       const text=cleanPayer(pageText(cell));
@@ -553,10 +557,59 @@ function createAttachmentAudit(env) {
     if(f.count&&f.values.length===f.count&&values.length&&
         values.every(v=>v&&v.length<=200)&&new Set(values).size===1&&
         (f.count===1||f.mode==='精确标签'))return values[0];
-    throw Error('字段「付款方名称」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个；不同非空值 '+new Set(values.filter(Boolean)).size+' 个）');
+    throw Error('字段「付款方名称」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个；不同非空值 '+new Set(values.filter(Boolean)).size+' 个；隐藏精确标签节点 '+f.hiddenCount+' 个）');
   }
   function controls(e) {return [...e.querySelectorAll('input,textarea,select')].filter(x=>
     !['hidden','password','file','button','submit','reset','checkbox','radio'].includes(x.type));}
+  function formDiagnostics(d) {
+    const fields=[...d.querySelectorAll(fieldSelector)].filter(e=>!e.closest('#oa-mobile-readonly-probe'));
+    const labels=[];
+    // Only output short field labels matching a fixed vocabulary; never dump
+    // arbitrary form contents, email addresses, IDs, or hidden control values.
+    const hints=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人','客户名称','单位名称','开票单位','发票抬头','开具发票金额','开票金额','发票金额','账单附件及合同','账单附件和合同','说明','说明栏','备注','邮箱','电子邮箱','电子邮件','收件邮箱'];
+    for(const word of hints) {
+      const exact=fields.filter(e=>labelText(e)===word);
+      if(exact.length)labels.push(word+'（可见'+exact.filter(e=>!hiddenField(e)).length+'／隐藏'+exact.filter(hiddenField).length+'）');
+    }
+    const text=norm(pageText(d));
+    const clues=hints.filter(w=>text.includes(w));
+    return '表单诊断：页面文字长度 '+text.length+'；可编辑控件 '+controls(d).length+'；标签 '+(labels.join('、')||'未发现已知标签')+'；页面关键词 '+(clues.join('、')||'无');
+  }
+  function emailField(d) {
+    const f=fieldCells(d,['说明','说明栏']);
+    if(f.count!==1||f.values.length!==1)return {ok:false,reason:'说明栏未唯一定位（'+f.mode+' '+f.count+' 个；内容区 '+f.values.length+' 个）',key:''};
+    const cell=f.values[0];
+    const pieces=[pageText(cell)];
+    for(const e of controls(cell))if(!hiddenField(e))pieces.push(e.value||'');
+    for(const e of cell.querySelectorAll('a[href^="mailto:"]'))if(!hiddenField(e))pieces.push((e.getAttribute('href')||'').slice(7).split('?')[0]);
+    for(const e of cell.querySelectorAll('iframe,frame')){
+      try{
+        const child=e.contentDocument;
+        if(child&&child.location.origin===d.location.origin&&!hiddenField(e))pieces.push(pageText(child));
+      }catch{}
+    }
+    const email=/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+/gi;
+    function valid(text) {
+      const out=[];
+      for(const m of text.matchAll(email)){
+        const v=m[0],local=v.split('@')[0],domain=v.split('@')[1],before=text[m.index-1]||'',after=text[m.index+v.length]||'';
+        if(local.length>64||v.length>254||local.startsWith('.')||local.endsWith('.')||local.includes('..')||
+            /[A-Z0-9.@_%+-]/i.test(before)||/[A-Z0-9.@_%+-]/i.test(after)||!/[A-Z]{2,63}$/i.test(domain.split('.').pop()))continue;
+        out.push(v);
+      }
+      return out;
+    }
+    const original=pieces.map(x=>String(x||''));
+    const cleaned=original.map(x=>x.replace(/[\u200B-\u200D\uFEFF]/g,''));
+    // Fullwidth or split/obfuscated addresses are diagnostic only, not passes.
+    const matches=[...new Set(cleaned.flatMap(valid))];
+    const key=snapshotKey(original);
+    if(matches.length)return {ok:true,reason:'说明栏识别到 '+matches.length+' 个邮箱格式（未验证是否真实可投递）',key};
+    const chars=original.join('').trim().length;
+    const at=original.join('').match(/[@＠]/g)?.length||0;
+    const full=original.some(t=>/[＠．]/.test(t));
+    return {ok:false,reason:!chars?'说明栏当前可读内容为空（不等于人工确认无邮箱）':'说明栏有内容（'+chars+' 字符，@或＠ '+at+' 个'+(full?'；含全角符号':'')+'），未识别到符合格式的邮箱',key};
+  }
   function inventory(cell) {
     const files=new LocalMap();
     for(const node of cell.querySelectorAll('a,[title],[data-filename]')) {
@@ -640,7 +693,7 @@ function createAttachmentAudit(env) {
   const getSnapshot=env.getSnapshot||snapshot;
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.5.5（只读）'];
+    const lines=['OA 附件核验 v0.5.6（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -682,7 +735,7 @@ function createAttachmentAudit(env) {
       return {ok:false,report:lines.join('\n')};
     }
   }
-  return {cleanPayer,fileName,fileURL,downloadSource,snapshot,audit};
+  return {cleanPayer,fileName,fileURL,downloadSource,snapshot,audit,emailField,formDiagnostics};
 }
 
 const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,makeDownloadResolver:createDownloadResolver});
@@ -806,7 +859,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
                 if(prior!==form){prior=form;since=Date.now();}
                 const checker=createAttachmentAudit({allowed,norm,pageText,AuditCore,rootWindow:popup,makeDownloadResolver:createDownloadResolver});
                 try {const snap=checker.snapshot();if(snap.id!==item.rid)throw Error('详情ID不一致');return {checker,snap,form};}
-                catch(e){last=e.message;if(Date.now()-since>3500)throw Object.assign(Error(last),{confirmed:true});}
+                catch(e){last=e.message;if(Date.now()-since>12000)throw Object.assign(Error(last+'\n'+checker.formDiagnostics(form)),{confirmed:true});}
               }
             } else last='未找到唯一已加载的bodyiframe';
           }else if(d.location.origin===location.origin){last='实际页面路径：'+d.location.pathname+'；尚未进入预期详情页';}
@@ -815,22 +868,12 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }
       throw Error(stopped()?'用户停止':last+'（等待超时）');
     }
-    function emailCheck(d) {
-      const label=e=>/^(说明|说明栏)[*＊:：]*$/.test(norm(pageText(e)).replace(/^[*＊]/,''));
-      const matches=[...d.querySelectorAll('td,th,label,span')].filter(e=>label(e)&&![...e.querySelectorAll('td,th,label,span')].some(label));
-      const cells=[...new Set(matches.map(e=>e.closest('td,th')||e))];
-      if(cells.length!==1)return {ok:false,reason:'说明栏未唯一定位，邮箱待核实'};
-      const cell=cells[0],value=cell.querySelector('textarea,input:not([type=hidden])')?cell:cell.nextElementSibling;
-      if(!value)return {ok:false,reason:'说明栏内容未定位'};
-      const text=[pageText(value),...[...value.querySelectorAll('textarea,input:not([type=hidden])')].map(e=>e.value)].join(' ');
-      const email=/\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)+\b/i;
-      return email.test(text)?{ok:true,reason:'说明栏识别到邮箱格式（未验证邮箱是否真实可投递）'}:{ok:false,reason:'说明栏未识别到符合格式的邮箱'};
-    }
+    function emailCheck(d) {return AttachmentAudit.emailField(d);}
     function report(items,results,started,complete,reason='') {
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.5.5（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.5.6（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；PDF仅核对文件名，邮箱仅核对格式。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -875,7 +918,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
             if(stopped())throw Error('用户停止，当前核验不计入通过');
             if(checker.snapshot().key!==snap.key)throw Error('单据身份或材料发生变化');
             const finalEmail=emailCheck(form);
-            if(finalEmail.ok!==email.ok||finalEmail.reason!==email.reason)throw Error('说明栏在核验期间发生变化');
+            if(finalEmail.ok!==email.ok||finalEmail.key!==email.key)throw Error('说明栏在核验期间发生变化');
             status=result.ok&&email.ok?'通过':'待核实';
             detail=result.report+'\n邮箱格式核验：'+email.reason;
           }
@@ -1006,7 +1049,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.5.5（只读）',
+    return ['OA 发票定位 v0.5.6（只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1071,7 +1114,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.5.5';
+    check.textContent = 'OA 发票定位 v0.5.6';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
