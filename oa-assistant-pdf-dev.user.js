@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.2
+// @version      0.6.3
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -681,7 +681,7 @@ function createAttachmentAudit(env) {
     }
     return {ok:false,reason:chars<40?'可提取正文过少，疑似扫描件，需OCR复核':mentioned?'正文出现付款方全称，但未可靠绑定合同主体标签':'已检查页面未确认付款方合同主体',chars};
   }
-  async function extractPdf(data,onProgress) {
+  async function extractPdfInRealm(data,onProgress) {
     const deadline=Date.now()+40000;
     let task=null;
     async function within(p,label){
@@ -719,6 +719,103 @@ function createAttachmentAudit(env) {
       }
       return {pages,total:n};
     }finally{if(task)try{const cleanup=task.destroy();if(cleanup&&typeof cleanup.catch==='function')cleanup.catch(()=>{});}catch{}}
+  }
+  // Run the library in a fresh opaque-origin realm: do not replace OA's Map
+  // or JSON and do not grant the parser access to OA's DOM or session cookies.
+  function isolatedPdfBootstrap(parentOrigin,parse) {
+    let initialized=false;
+    function receive(event){
+      if(initialized||event.source!==parent||event.origin!==parentOrigin||
+          event.data?.type!=='oa-pdf-init-v1'||event.ports.length!==1)return;
+      initialized=true;
+      window.removeEventListener('message',receive);
+      const port=event.ports[0];
+      try{
+        const m=new Map();
+        m.set('probe',17);
+        if(m.get('probe')!==17||typeof JSON.stringify!=='function')throw Error('独立环境原生对象检查失败');
+      }catch(e){port.postMessage({type:'error',message:e.message||'原生对象检查失败'});port.close();return;}
+      let started=false;
+      port.onmessage=async message=>{
+        if(started||message.data?.type!=='parse')return;
+        started=true;
+        try{
+          const bytes=message.data.bytes;
+          if(!(bytes instanceof Uint8Array)||bytes.length<5||bytes.length>40*1024*1024)throw Error('PDF缓冲区无效');
+          const result=await parse(bytes,text=>port.postMessage({type:'progress',text}));
+          port.postMessage({type:'result',result});
+        }catch(e){port.postMessage({type:'error',message:String(e.message||e.name||'正文解析失败').slice(0,500)});}
+        finally{port.close();}
+      };
+      port.postMessage({type:'ready'});
+    }
+    window.addEventListener('message',receive);
+    parent.postMessage({type:'oa-pdf-frame-ready-v1'},parentOrigin);
+  }
+  async function extractPdf(data,onProgress) {
+    if(typeof MessageChannel!=='function')throw Error('浏览器不支持独立解析所需的MessageChannel');
+    const frame=document.createElement('iframe');
+    frame.setAttribute('sandbox','allow-scripts');
+    frame.setAttribute('referrerpolicy','no-referrer');
+    frame.setAttribute('aria-hidden','true');
+    frame.style.cssText='position:fixed;left:0;top:0;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+    if(!('srcdoc' in frame))throw Error('浏览器不支持独立PDF解析页面');
+    const origin=location.origin;
+    if(!allowed.has(origin))throw Error('当前页面不在允许的OA站点');
+    const js='const PDF_BASE='+ "'"+PDF_BASE+"';\n"+'('+isolatedPdfBootstrap.toString()+')('+"'"+origin+"',"+extractPdfInRealm.toString()+');';
+    if(/<\/script/i.test(js))throw Error('独立解析脚本内容异常');
+    const csp="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net blob:; worker-src blob:; connect-src https://cdn.jsdelivr.net; font-src https://cdn.jsdelivr.net data:; img-src data: blob:; base-uri 'none'; form-action 'none'";
+    frame.srcdoc='<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="'+csp+'"></head><body><script>'+js+'</'+'script></body></html>';
+    let timer=null,channel=null,settled=false,init=false,sent=false,stage='等待独立解析页面启动';
+    return new Promise((resolve,reject)=>{
+      function finish(error,result){
+        if(settled)return;settled=true;
+        clearTimeout(timer);
+        window.removeEventListener('message',onReady);
+        if(channel){try{channel.port1.close();}catch{}try{channel.port2.close();}catch{}}
+        try{frame.remove();}catch{}
+        if(error)reject(error);else resolve(result);
+      }
+      function onReady(event){
+        if(settled||init||event.source!==frame.contentWindow||event.origin!=='null'||
+          event.data?.type!=='oa-pdf-frame-ready-v1')return;
+        init=true;stage='检查独立解析环境';
+        try{
+          channel=new MessageChannel();
+          channel.port1.onmessage=event=>{
+            if(settled)return;
+            const m=event.data;
+            if(m?.type==='ready'&&!sent){
+              sent=true;stage='独立环境已启动，等待PDF解析';
+              try{
+                onProgress('PDF独立环境原生Map/JSON检查通过，开始解析…');
+                const bytes=data.byteOffset===0&&data.byteLength===data.buffer.byteLength?data:data.slice();
+                channel.port1.postMessage({type:'parse',bytes},[bytes.buffer]);
+              }catch(e){finish(Error('PDF数据传递失败：'+e.message));}
+            }else if(m?.type==='progress'&&sent&&typeof m.text==='string'){
+              stage=m.text.slice(0,160);onProgress(stage);
+            }else if(m?.type==='error'){
+              finish(Error('独立PDF解析：'+String(m.message||'未知错误').slice(0,500)));
+            }else if(m?.type==='result'&&sent){
+              const result=m.result;
+              if(!result||!Array.isArray(result.pages)||result.pages.length<1||result.pages.length>20||
+                !Number.isSafeInteger(result.total)||result.total<result.pages.length||result.total>500||
+                result.pages.some(p=>!p||!Number.isSafeInteger(p.page)||p.page<1||p.page>result.total||typeof p.text!=='string'||p.text.length>200000))
+                return finish(Error('独立解析返回内容不符合预期'));
+              finish(null,result);
+            }
+          };
+          channel.port1.onmessageerror=()=>finish(Error('独立解析消息无法读取'));
+          frame.contentWindow.postMessage({type:'oa-pdf-init-v1'},'*',[channel.port2]);
+        }catch(e){finish(Error('独立解析通信初始化失败：'+e.message));}
+      }
+      window.addEventListener('message',onReady);
+      timer=setTimeout(()=>finish(Error('独立PDF解析超时：'+stage+'（可能受到浏览器或页面安全策略限制）')),55000);
+      try{
+        onProgress('正在启动独立PDF解析环境…');
+        document.body.append(frame);
+      }catch(e){finish(Error('独立解析页面无法启动：'+e.message));}
+    });
   }
   async function readPdfAttempt(u,onProgress,fetcher,timeoutMs) {
     const limit=40*1024*1024,controller=new AbortController();
@@ -835,19 +932,20 @@ function createAttachmentAudit(env) {
     const downloaded=await readPdfAttachment(u,onProgress,env.fetch||fetch,()=>{
       if(getSnapshot().key!==snap.key)throw Error('PDF下载重试前单据或附件发生变化');
     });
-    const data=downloaded.data;
+    const data=downloaded.data,downloadedBytes=data.byteLength;
+    if(downloadedBytes<5)throw Error('PDF下载数据为空或不完整');
     if(getSnapshot().key!==snap.key)throw Error('PDF读取期间单据或附件发生变化');
-    onProgress('PDF下载成功（'+data.length+'字节），开始正文提取…');
+    onProgress('PDF下载成功（'+downloadedBytes+'字节），开始正文提取…');
     let extracted;
     try{extracted=await (env.extractPdf||extractPdf)(data,onProgress);}
-    catch(e){throw Error('PDF下载成功（'+data.length+'字节）；正文解析失败：'+(e.message||e.name||'未知错误'));}
+    catch(e){throw Error('PDF下载成功（'+downloadedBytes+'字节）；正文解析失败：'+(e.message||e.name||'未知错误'));}
     if(getSnapshot().key!==snap.key)throw Error('PDF识别期间单据或附件发生变化');
     const result=bodyEvidence(snap.payer,extracted.pages);
-    return {...result,reason:(downloaded.attempts.length?downloaded.attempts.join('；')+'；重试成功；':'')+'PDF下载成功（'+data.length+'字节）；已提取'+extracted.pages.length+'/'+extracted.total+'页；'+result.reason};
+    return {...result,reason:(downloaded.attempts.length?downloaded.attempts.join('；')+'；重试成功；':'')+'PDF下载成功（'+downloadedBytes+'字节）；已提取'+extracted.pages.length+'/'+extracted.total+'页；'+result.reason};
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.2（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.3（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1048,7 +1146,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.2（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.3（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1225,7 +1323,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.2（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.3（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1290,7 +1388,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.2 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.3 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
