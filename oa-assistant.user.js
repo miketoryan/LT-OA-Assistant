@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · 只读检查
 // @namespace    oa-local-probe
-// @version      0.5.4
+// @version      0.5.5
 // @description  自动遍历当前待办页的发票详情、核验并汇总报告，不填写或提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -496,16 +496,64 @@ function createAttachmentAudit(env) {
     }
     walk(env.rootWindow||window,0);return docs;
   }
+  // OA may replace native JSON, as it does Map. Encode snapshots without
+  // any page JSON object; length prefixes keep different field tuples distinct.
+  function snapshotKey(parts) {
+    function encode(v) {
+      if(Array.isArray(v))return 'a'+v.length+':'+v.map(encode).join('');
+      const t=String(v);
+      return 's'+t.length+':'+t;
+    }
+    return encode(parts);
+  }
+  function labelText(e) {
+    return norm(pageText(e)).replace(/[＊*：:]/g,'').replace(/(?:[（(]必填[）)])$/,'');
+  }
+  function hiddenField(e) {
+    try {
+      for(let p=e;p;p=p.parentElement) {
+        if(p.hidden||p.getAttribute('aria-hidden')==='true')return true;
+        const css=p.ownerDocument.defaultView.getComputedStyle(p);
+        if(css.display==='none'||css.visibility==='hidden'||css.visibility==='collapse')return true;
+      }
+    }catch{}
+    return false;
+  }
+  function fieldCells(d,aliases) {
+    const nodes=[...d.querySelectorAll('td,th,label,span')].filter(e=>!e.closest('#oa-mobile-readonly-probe')&&!hiddenField(e));
+    const exact=e=>aliases.includes(labelText(e));
+    const partial=e=>{const t=labelText(e);return t.length<=60&&aliases.some(a=>t.includes(a));};
+    function find(match) {
+      return [...new Set(nodes.filter(e=>match(e)&&
+        ![...e.querySelectorAll('td,th,label,span')].some(c=>!hiddenField(c)&&match(c)))
+        .map(e=>e.closest('td,th')||e))];
+    }
+    const strict=find(exact);
+    const cells=strict.length?strict:find(partial);
+    const values=[...new Set(cells.map(cell=>controls(cell).length?cell:cell.nextElementSibling)
+      .filter(e=>e&&!hiddenField(e)))];
+    return {values,mode:strict.length?'精确标签':'兼容标签',count:cells.length};
+  }
   function labelCell(d,aliases) {
-    const matches=e=>{const s=norm(pageText(e)).replace(/[＊*：:]/g,'');return s.length<=60&&aliases.some(a=>s.includes(a));};
-    const hits=[...d.querySelectorAll('td,th,label,span')].filter(e=>!e.closest('#oa-mobile-readonly-probe')&&matches(e)&&
-      ![...e.querySelectorAll('td,th,label,span')].some(matches));
-    const cells=[...new Set(hits.map(e=>e.closest('td,th')||e))];
-    if(cells.length!==1)throw Error('字段「'+aliases[0]+'」未唯一定位');
-    const cell=cells[0],inputs=controls(cell);
-    const value=inputs.length?cell:cell.nextElementSibling;
-    if(!value)throw Error('字段「'+aliases[0]+'」的内容区域缺失');
-    return value;
+    const f=fieldCells(d,aliases);
+    if(f.count!==1||f.values.length!==1)throw Error('字段「'+aliases[0]+'」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个）');
+    return f.values[0];
+  }
+  function payerField(d) {
+    const aliases=['付款方名称','付款单位名称','购买方名称'];
+    const f=fieldCells(d,aliases);
+    const values=f.values.map(cell=>{
+      const text=cleanPayer(pageText(cell));
+      if(text&&!aliases.includes(labelText(cell)))return text;
+      const inputs=[...new Set(controls(cell).map(e=>cleanPayer(e.value)).filter(Boolean))];
+      return inputs.length===1?inputs[0]:'';
+    });
+    // Identical duplicate exact labels are acceptable only when every visible
+    // candidate supplies the same nonempty payer. Never guess among conflicts.
+    if(f.count&&f.values.length===f.count&&values.length&&
+        values.every(v=>v&&v.length<=200)&&new Set(values).size===1&&
+        (f.count===1||f.mode==='精确标签'))return values[0];
+    throw Error('字段「付款方名称」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个；不同非空值 '+new Set(values.filter(Boolean)).size+' 个）');
   }
   function controls(e) {return [...e.querySelectorAll('input,textarea,select')].filter(x=>
     !['hidden','password','file','button','submit','reset','checkbox','radio'].includes(x.type));}
@@ -574,7 +622,7 @@ function createAttachmentAudit(env) {
     for(const id of readIds(root.document))ids.add(id);
     if(ids.size!==1)throw Error('详情单据ID未唯一确定或与外层页面不一致');
     const id=[...ids][0];
-    const payer=cleanPayer(pageText(labelCell(d,['付款方名称','付款单位名称','购买方名称'])));
+    const payer=payerField(d);
     if(!payer||payer.length>200)throw Error('付款方名称为空或无法可靠分离');
     const amountCell=labelCell(d,['开具发票金额','开票金额','发票金额']),inputs=controls(amountCell);
     const raw=inputs.length?inputs.map(e=>e.value||''):[pageText(amountCell)];
@@ -586,13 +634,13 @@ function createAttachmentAudit(env) {
     if(!pdfs.length)throw Error('附件区未识别到PDF合同');
     if(excels.length!==1)throw Error('附件区需要唯一的Excel明细（当前'+excels.length+'个）');
     const excel=excels[0],source=downloadSource(excel,files,id);
-    const key=JSON.stringify([id,payer,String(amount),files.map(f=>f.name).sort(),source.urls.slice().sort()]);
+    const key=snapshotKey([id,payer,String(amount),files.map(f=>f.name).sort(),source.urls.slice().sort()]);
     return {id,payer,amount,pdfs:pdfs.map(f=>f.name),excel:excel.name,source,key,d,w};
   }
   const getSnapshot=env.getSnapshot||snapshot;
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.5.4（只读）'];
+    const lines=['OA 附件核验 v0.5.5（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -782,7 +830,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.5.4（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.5.5（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；PDF仅核对文件名，邮箱仅核对格式。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -958,7 +1006,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.5.4（只读）',
+    return ['OA 发票定位 v0.5.5（只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1023,7 +1071,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.5.4';
+    check.textContent = 'OA 发票定位 v0.5.5';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
