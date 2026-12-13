@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.4
+// @version      0.6.5
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -971,7 +971,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.4（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.5（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1172,7 +1172,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.4（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.5（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1349,7 +1349,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.4（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.5（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1358,6 +1358,41 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       ...(limited ? ['已达到遍历上限，报告不完整。'] : []),
       '以上仅是当前已加载页面的线索；未翻页、未点击、未填写、未提交。'
     ].join('\n');
+  }
+  // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
+  function previewDiagnostics(root) {
+    const lines=['OA PDF预览诊断 v0.6.5（只读）'],seen=new Set();let blocked=0;
+    function visit(w,depth) {
+      if(depth>12||seen.size>=60)return;
+      let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
+      if(seen.has(d))return;seen.add(d);
+      const pages=[...d.querySelectorAll('[data-page-number="1"],#pageContainer1')];
+      const regions=pages.length?pages:[d];
+      let layers=0,chars=0,canvases=0,rendered=0,readable=0,images=0;
+      const visited=new Set();
+      for(const region of regions) {
+        for(const layer of region.querySelectorAll('.textLayer,.text-layer')) {
+          if(visited.has(layer))continue;visited.add(layer);layers++;
+          chars+=(layer.textContent||'').trim().length;
+        }
+        for(const c of region.querySelectorAll('canvas')) {
+          if(visited.has(c))continue;visited.add(c);canvases++;
+          if(c.width>0&&c.height>0){rendered++;try{const ctx=c.getContext('2d');if(ctx){ctx.getImageData(0,0,1,1);readable++;}}catch{}}
+        }
+        for(const image of region.querySelectorAll('img')) {
+          if(visited.has(image))continue;visited.add(image);
+          if(image.complete&&image.naturalWidth>0&&image.naturalHeight>0)images++;
+        }
+      }
+      lines.push('页面 '+seen.size+'：'+(pages.length?'已定位首页容器':'未定位首页容器（统计整页）')+'；文字层 '+layers+'；文字字符 '+chars+'；画布 '+canvases+'；有尺寸 '+rendered+'；像素可读 '+readable+'；已加载图片 '+images);
+      const children=new Set();
+      for(const f of d.querySelectorAll('iframe,frame'))try{if(f.contentWindow)children.add(f.contentWindow);}catch{}
+      try{for(let i=0;i<w.frames.length;i++)children.add(w.frames[i]);}catch{}
+      for(const c of children)visit(c,depth+1);
+    }
+    visit(root,0);
+    return lines.concat(['可读取页面：'+seen.size+'；无法读取页面：'+blocked,
+      '仅统计结构与一个画布像素的读取权限，不读取或上传合同正文、图片、账号、Cookie；未提交审批。']).join('\n');
   }
   async function copyReport(output, status) {
     let selected = false;
@@ -1400,6 +1435,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const check = document.createElement('button'), toggle = document.createElement('button');
     const copy = document.createElement('button');
     const audit = document.createElement('button');
+    const preview = document.createElement('button'); preview.textContent='PDF预览诊断';
     const batch = document.createElement('button'), stop = document.createElement('button');
     batch.textContent = '批量核验待办'; stop.textContent = '停止'; stop.disabled = true;
     let stopRequested=false,lastCSV='';
@@ -1410,11 +1446,11 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     status.setAttribute('aria-live', 'polite');
     status.style.cssText = 'font:14px system-ui;margin-top:6px';
     copy.textContent = '复制结果';
-    for (const button of [check, audit, batch, stop, copy, toggle, exportCSV]) {
+    for (const button of [check, audit, batch, stop, copy, toggle, exportCSV, preview]) {
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.4 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.5 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
@@ -1424,6 +1460,10 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       try { output.value = inspect(); } catch (e) { output.value = '检查异常：' + e.name; }
       output.style.display = 'block'; toggle.textContent = '收起结果';
       status.textContent = '结果已生成，点“复制结果”。';
+    });
+    preview.addEventListener('click', () => {
+      try { output.value=previewDiagnostics(window); } catch(e) { output.value='预览诊断失败：'+e.name; }
+      output.style.display='block';toggle.textContent='收起结果';status.textContent='诊断完成，请点复制结果。';
     });
     toggle.addEventListener('click', () => {
       const hide = output.style.display !== 'none';
@@ -1469,7 +1509,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }catch(e){output.value+='\n批量核验中止：'+e.message;status.textContent='核验中止，请复制结果。';}
       finally{stop.disabled=true;for(const b of [check,audit,batch,copy])b.disabled=false;}
     });
-    panel.append(batch, stop, audit, check, copy, exportCSV, toggle, status, output);
+    panel.append(batch, stop, audit, check, preview, copy, exportCSV, toggle, status, output);
     document.body.append(panel);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once:true});
