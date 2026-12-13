@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.3
-// @description  保留手机批量成功路径，增加失败加载结构诊断；保留三项规则及强制PDF正文测试，只读不提交
+// @version      0.7.4
+// @description  优先原手机批量路径，兼容本条bodyiframe内部继承来源的业务表单；保留三项规则及PDF测试，只读不提交
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -502,16 +502,21 @@ function createAttachmentAudit(env) {
       if(/^(request[_-]?id|req[_-]?id)$/i.test(e.name||e.id||'')&&/^\d{1,18}$/.test(e.value||'')) ids.add(e.value.replace(/^0+(?=\d)/,''));
     return ids;
   }
-  function documents(startWindow) {
+  function documents(startWindow,includeInherited=false) {
     const docs=[],seen=new Set();
-    function walk(w,depth) {
-      let d;try{d=w.document;if(!d?.documentElement||!allowed.has(d.location.origin))return;}catch{return;}
+    function walk(w,depth,parentTrusted=false) {
+      let d;try{
+        d=w.document;
+        if(!d?.documentElement)return;
+        const inherited=includeInherited&&parentTrusted&&/^about:(blank|srcdoc)(?:[?#]|$)/i.test(d.location.href);
+        if(!allowed.has(d.location.origin)&&!inherited)return;
+      }catch{return;}
       if(seen.has(d)||depth>12||seen.size>=60)return;
       seen.add(d);docs.push({w,d});
       const children=new Set();
       for(const f of d.querySelectorAll('iframe,frame'))try{if(f.contentWindow)children.add(f.contentWindow);}catch{}
       try{for(let i=0;i<w.frames.length;i++)children.add(w.frames[i]);}catch{}
-      for(const child of children)walk(child,depth+1);
+      for(const child of children)walk(child,depth+1,true);
     }
     walk(startWindow||env.rootWindow||window,0);return docs;
   }
@@ -561,6 +566,25 @@ function createAttachmentAudit(env) {
     const f=fieldCells(d,aliases);
     if(f.count!==1||f.values.length!==1)throw Error('字段「'+aliases[0]+'」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个）');
     return f.values[0];
+  }
+  function selectBusinessForm(primary) {
+    const hasFields=d=>[
+      payerAliases,['开具发票金额','开票金额','发票金额'],['账单附件及合同','账单附件和合同']
+    ].every(aliases=>{const f=fieldCells(d,aliases);return f.count>0&&f.values.length>0;});
+    // Preserve the previously successful mobile bodyiframe path first.
+    if(hasFields(primary.d))return {...primary,mode:'原bodyiframe'};
+    const candidates=documents(primary.w,true).filter(({w,d})=>{
+      if(w===primary.w||d.readyState!=='complete')return false;
+      let current=w;
+      for(let depth=0;depth<12&&current!==primary.w;depth++){
+        let frame;try{frame=current.frameElement;}catch{return false;}
+        if(!frame||!frame.isConnected||hiddenField(frame)||![...frame.getClientRects()].some(r=>r.width>0&&r.height>0))return false;
+        current=current.parent;
+      }
+      return current===primary.w&&hasFields(d);
+    });
+    if(candidates.length>1)throw Error('原bodyiframe内部存在多个可见业务表单，禁止自动选择');
+    return candidates.length?{...candidates[0],mode:'原bodyiframe内唯一可见业务表单'}:{...primary,mode:'原bodyiframe（业务字段尚未出现）'};
   }
   function payerField(d) {
     const aliases=payerAliases;
@@ -625,6 +649,7 @@ function createAttachmentAudit(env) {
     const root=env.rootWindow||window,lines=[];
     const route=d=>{
       let p='';try{p=d.location.pathname;}catch{return '不可读';}
+      try{if(/^about:(blank|srcdoc)(?:[?#]|$)/i.test(d.location.href))return d.location.href.split(/[?#]/)[0]+'（继承父页来源）';}catch{}
       return /^\/[A-Za-z0-9_./-]{0,180}$/.test(p)?p:'非标准路径已省略';
     };
     const fold=s=>String(s||'').normalize('NFKC').replace(/[\s\u200b-\u200d\ufeff]/g,'');
@@ -634,7 +659,7 @@ function createAttachmentAudit(env) {
     let sandbox='未发现外层sandbox';
     try{const f=root.frameElement;if(f?.hasAttribute('sandbox'))sandbox='外层sandbox='+f.getAttribute('sandbox')+'；表单提交'+(f.sandbox.contains('allow-forms')?'允许':'禁用');}catch{}
     lines.push('手机批量加载诊断（沿用原打开路径；仅结构信息）',sandbox);
-    const docs=documents();
+    const docs=documents(undefined,true);
     lines.push('可读取页面数：'+docs.length+'；以下最多列出12页');
     for(const {w,d} of docs.slice(0,12)) {
       try {
@@ -656,7 +681,7 @@ function createAttachmentAudit(env) {
         for(const frame of frames)try{if(!frame.contentWindow?.document?.documentElement)unreadable++;}catch{unreadable++;}
         const forms=[...d.querySelectorAll('form')].slice(0,3).map(form=>{
           let action='';try{const u=new URL(form.getAttribute('action')||d.location.href,d.location.href);action=route({location:u});}catch{action='无法读取';}
-          return String(form.method||'get').toUpperCase()+' '+action;
+          return String(form.getAttribute('method')||'get').toUpperCase()+' '+action;
         });
         lines.push('页面 '+(w===root?'详情根页':w.name==='bodyiframe'?'bodyiframe':'子框架')+(d===primary?'（原定位目标）':'')+
           '：'+route(d)+'；状态='+d.readyState+'；'+(visible?'可见':'隐藏')+'；ID='+binding,
@@ -695,11 +720,11 @@ function createAttachmentAudit(env) {
     if(!download&&!(kind==='pdf'?/\.pdf$/i:/\.xlsx$/i).test(u.pathname))return null;
     u.hash='';return {url:u.href,key:download?u.pathname.toLowerCase()+':'+ids[0]:u.href};
   }
-  function downloadSource(file,files,id) {
+  function downloadSource(file,files,id,baseOverride='') {
     const kind=/\.pdf$/i.test(file.name)?'pdf':'xlsx';
     const typedURL=(raw,base,rid)=>fileURL(raw,base,rid,kind);
     const resolver=env.makeDownloadResolver ? env.makeDownloadResolver({fileURL:typedURL}) : null;
-    const nodes=new Set(),observed=[],urls=new LocalMap(),base=file.cell.ownerDocument.location.href;
+    const nodes=new Set(),observed=[],urls=new LocalMap(),base=baseOverride||file.cell.ownerDocument.location.href;
     for(const n of file.nodes) {
       nodes.add(n);
       const owner=n.closest('a,[onclick]');if(owner&&file.cell.contains(owner))nodes.add(owner);
@@ -734,10 +759,21 @@ function createAttachmentAudit(env) {
   function snapshot() {
     const forms=documents().filter(({w,d})=>w.name==='bodyiframe'&&/\/workflow\/request\/ManageRequestNoFormIframe\.jsp$/i.test(d.location.pathname));
     if(forms.length!==1)throw Error('未找到唯一的本条发票bodyiframe，请在发票详情页运行');
-    const {d,w}=forms[0],ids=readIds(d),root=env.rootWindow||window;
+    const primary=forms[0],selected=selectBusinessForm(primary),{d,w}=selected;
+    const ids=readIds(primary.d),root=env.rootWindow||window;
     for(const id of readIds(root.document))ids.add(id);
+    let branch=w;
+    for(let depth=0;depth<12&&branch!==primary.w;depth++){
+      for(const id of readIds(branch.document))ids.add(id);
+      branch=branch.parent;
+    }
+    if(branch!==primary.w)throw Error('业务表单已离开本条bodyiframe，结果无效');
     if(ids.size!==1)throw Error('详情单据ID未唯一确定或与外层页面不一致');
     const id=[...ids][0];
+    const origin=primary.d.location.origin;
+    const inherited=/^about:(blank|srcdoc)(?:[?#]|$)/i.test(d.location.href);
+    const baseURL=inherited?d.baseURI:d.location.href;
+    if(new URL(baseURL).origin!==origin)throw Error('业务表单附件基地址与本条OA来源不一致');
     const payer=payerField(d);
     if(!payer||payer.length>200)throw Error('付款方名称为空或无法可靠分离');
     const amountCell=labelCell(d,['开具发票金额','开票金额','发票金额']),inputs=controls(amountCell);
@@ -749,12 +785,12 @@ function createAttachmentAudit(env) {
     const pdfs=files.filter(f=>/\.pdf$/i.test(f.name)),excels=files.filter(f=>/\.(xlsx?|xlsm)$/i.test(f.name));
     if(!pdfs.length)throw Error('附件区未识别到PDF合同');
     if(excels.length!==1)throw Error('附件区需要唯一的Excel明细（当前'+excels.length+'个）');
-    const excel=excels[0],source=downloadSource(excel,files,id);
-    const pdfSources=pdfs.map(f=>({name:f.name,...downloadSource(f,files,id)}));
+    const excel=excels[0],source=downloadSource(excel,files,id,inherited?baseURL:'');
+    const pdfSources=pdfs.map(f=>({name:f.name,...downloadSource(f,files,id,inherited?baseURL:'')}));
     const project=readInvoiceProject(d);
-    const key=snapshotKey([id,payer,String(amount),[project.status,project.category,project.name,project.reason],files.map(f=>f.name).sort(),source.urls.slice().sort(),
+    const key=snapshotKey([id,payer,String(amount),selected.mode,[project.status,project.category,project.name,project.reason],files.map(f=>f.name).sort(),source.urls.slice().sort(),
       pdfSources.map(f=>[f.name,f.urls.slice().sort()]).sort((a,b)=>a[0].localeCompare(b[0]))]);
-    return {id,payer,amount,project,pdfs:pdfs.map(f=>f.name),pdfSources,excel:excel.name,source,key,d,w};
+    return {id,payer,amount,project,origin,baseURL,formMode:selected.mode,pdfs:pdfs.map(f=>f.name),pdfSources,excel:excel.name,source,key,d,w};
   }
   const getSnapshot=env.getSnapshot||snapshot;
   // Development-only: force even a correctly named contract through PDF text.
@@ -1042,6 +1078,7 @@ function createAttachmentAudit(env) {
     throw Error('PDF下载未完成');
   }
   async function inspectBoundPdfPreview(snap,checkIdentity,onProgress){
+    const origin=snap.origin||snap.d.location.origin;
     const cell=labelCell(snap.d,['账单附件及合同','账单附件和合同']);
     const pdfFiles=inventory(cell).filter(f=>/\.pdf$/i.test(f.name));
     if(pdfFiles.length!==1)throw Error('需要唯一PDF附件才能绑定预览');
@@ -1054,17 +1091,17 @@ function createAttachmentAudit(env) {
     function accept(raw,base){
       if(typeof raw!=='string'||/^(javascript|data|blob):/i.test(raw.trim()))return '';
       let u;try{u=new URL(raw,base);}catch{return '';}
-      if(u.origin!==snap.d.location.origin||u.username||u.password||!/\.jsp$/i.test(u.pathname)||/FileDownload|VerifyLogin|Delete|Save|Submit|Operation/i.test(u.pathname))return '';
+      if(u.origin!==origin||u.username||u.password||!/\.jsp$/i.test(u.pathname)||/FileDownload|VerifyLogin|Delete|Save|Submit|Operation/i.test(u.pathname))return '';
       if([...u.searchParams.keys()].some(k=>/delete|save|submit|approve|reject|execute|action|method|operation|^op$|^cmd$/i.test(k)))return '';
       if([...u.searchParams].some(([k,v])=>/^(requestid|reqid)$/i.test(k)&&v!==snap.id))return '';
       return u.href;
     }
     try{
       checkIdentity();
-      const windows=new Set(documents().map(x=>x.w));let w=snap.w;
-      for(let i=0;i<12&&w;i++){windows.add(w);if(w===w.parent)break;w=w.parent;}
+      const windows=new Set(documents().map(x=>x.w)),inheritedWindows=new Set();let w=snap.w;
+      for(let i=0;i<12&&w;i++){windows.add(w);try{if(/^about:(blank|srcdoc)(?:[?#]|$)/i.test(w.location.href))inheritedWindows.add(w);}catch{}if(w===w.parent)break;w=w.parent;}
       try{
-        for(const w of windows){try{if(w.location.origin!==snap.d.location.origin)continue;const old=w.open;const wrapped=function(url,target){const safe=accept(url,w.location.href);if(safe)captured.add(safe);try{frame.contentWindow.opener=w;openerSet=frame.contentWindow.opener===w;if(typeof target==='string'&&/^[a-zA-Z_][a-zA-Z0-9_]{0,80}$/.test(target)&&!target.startsWith('_'))frame.contentWindow.name=target;}catch{}return frame.contentWindow;};w.open=wrapped;if(w.open===wrapped)restores.push(()=>{if(w.open===wrapped)w.open=old;});}catch{}}
+        for(const w of windows){try{if(w.location.origin!==origin&&!inheritedWindows.has(w))continue;const old=w.open;const wrapped=function(url,target){const safe=accept(url,w.location.origin===origin?w.location.href:snap.baseURL);if(safe)captured.add(safe);try{frame.contentWindow.opener=w;openerSet=frame.contentWindow.opener===w;if(typeof target==='string'&&/^[a-zA-Z_][a-zA-Z0-9_]{0,80}$/.test(target)&&!target.startsWith('_'))frame.contentWindow.name=target;}catch{}return frame.contentWindow;};w.open=wrapped;if(w.open===wrapped)restores.push(()=>{if(w.open===wrapped)w.open=old;});}catch{}}
         if(!restores.length)throw Error('浏览器不允许捕获本次附件预览打开地址');
         links[0].click();
       }finally{for(const restore of restores.reverse())try{restore();}catch{}}
@@ -1106,11 +1143,12 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap,decision='待核实';
-    const lines=['OA 附件核验 v0.7.3（PDF开发版·只读）','说明栏邮箱：不核验'];
+    const lines=['OA 附件核验 v0.7.4（PDF开发版·只读）','说明栏邮箱：不核验'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
         'PDF：'+snap.pdfs.join(' / '),'Excel：'+snap.excel);
+      if(snap.formMode)lines.push('业务表单来源：'+snap.formMode);
       const project=snap.project;
       if(!project)throw Error('开票项目尚未读取，需人工核实');
       lines.push('开票项目分类：'+(project.category||'未确认'),'开票项目名称：'+(project.name||'未确认'),
@@ -1325,7 +1363,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const manual=results.filter(r=>r.status==='待核实').length;
       const pendingReturn=results.filter(r=>r.status==='待退回（只读）').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.3（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.4（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；待退回（只读）：'+pendingReturn+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；PDF兜底使用本条预览首页文字层／本地OCR。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1502,7 +1540,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.7.3（PDF开发版·只读）',
+    return ['OA 发票定位 v0.7.4（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1514,7 +1552,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.7.3（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.7.4（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1652,7 +1690,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       channel.port1.onmessage=async e=>{if(settled)return;const m=e.data;if(m?.type==='ready'){setStage('通信已建立，传递首页和校验后的依赖',15000);try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
         else if(m?.type==='progress')setStage(String(m.text).slice(0,100),/recognizing|开始识别/.test(String(m.text))?90000:45000);
         else if(m?.type==='error')done(Error('本地OCR：'+m.message));
-        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.3（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.4（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
       window.addEventListener('message',ready);setStage('等待隔离页面启动',15000);document.body.append(frame);
     });
   }
@@ -1716,7 +1754,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.3 PDF测试';
+    check.textContent = 'OA 发票定位 v0.7.4 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
