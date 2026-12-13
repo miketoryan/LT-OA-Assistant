@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.3
+// @version      0.6.4
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -817,81 +817,107 @@ function createAttachmentAudit(env) {
       }catch(e){finish(Error('独立解析页面无法启动：'+e.message));}
     });
   }
-  async function readPdfAttempt(u,onProgress,fetcher,timeoutMs) {
+  async function readPdfAttempt(u,onProgress,fetcher,timeoutMs,partial=null) {
     const limit=40*1024*1024,controller=new AbortController();
-    let stage='等待OA响应头',received=0,declared=null,http='',mime='',timer,idleTimer,reader=null,expired=false,timeoutReason='';
-    let rejectDeadline;
-    const summary=()=>stage+'；已接收 '+received+' 字节'+(declared!==null?'／声明 '+declared+' 字节':'')+
-      (http?'；HTTP '+http:'')+(mime?'；类型 '+mime:'');
-    const checkActive=()=>{if(expired)throw Object.assign(Error(timeoutReason||'PDF下载超时'),{pdfTimedOut:true});};
+    let chunks=partial?partial.chunks.slice():[],received=partial?partial.received:0;
+    let total=partial?partial.total:null,etag=partial?partial.etag:'',range=false,encoded=false;
+    let stage='等待OA响应头',http='',mime='',timer,idleTimer,reader=null,expired=false,timeoutReason='',rejectDeadline;
+    let network=false,validated=false,declared=null;
+    const summary=()=>stage+'；累计接收 '+received+' 字节'+(total!==null?'／文件总长 '+total+' 字节':'')+
+      (http?'；HTTP '+http:'')+(mime?'；类型 '+mime:'')+'；Range支持 '+(range?'是':'未确认')+'；强ETag '+(etag?'有':'无');
     function expire(reason){
-      if(expired)return;
-      expired=true;timeoutReason=reason;
-      rejectDeadline(Object.assign(Error(reason),{pdfTimedOut:true}));
-      try{controller.abort();}catch{}
+      if(expired)return;expired=true;timeoutReason=reason;
+      rejectDeadline(Error(reason));try{controller.abort();}catch{}
     }
+    function checkActive(){if(expired)throw Error(timeoutReason||'PDF下载超时');}
     function resetIdle(){
       clearTimeout(idleTimer);
       idleTimer=setTimeout(()=>expire(stage==='等待OA响应头'?'等待OA响应头超时（45秒）':'PDF传输停滞（45秒无新数据）'),45000);
     }
     const work=async()=>{
-      const response=await fetcher(u,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal});
-      checkActive();
+      const options={method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal};
+      if(partial)options.headers={'Range':'bytes='+received+'-','If-Range':partial.etag};
+      network=true;
+      const response=await fetcher(u,options);network=false;checkActive();
       http=String(response.status);
-      mime=(response.headers.get('Content-Type')||'').split(';')[0].trim().slice(0,80);
-      const rawLength=response.headers.get('Content-Length');
+      const h=k=>response.headers.get(k);
+      mime=(h('Content-Type')||'').split(';')[0].trim().slice(0,80);
+      const currentTag=(h('ETag')||'').trim();
+      const strong=/^"[^"\r\n]+"$/.test(currentTag)?currentTag:'';
+      encoded=!!h('Content-Encoding')&&!/^identity$/i.test(h('Content-Encoding'));
+      range=/\bbytes\b/i.test(h('Accept-Ranges')||'');
+      const rawLength=h('Content-Length');
       if(rawLength!==null&&/^\d+$/.test(rawLength))declared=Number(rawLength);
-      stage='接收PDF响应体';
-      resetIdle();
-      onProgress('PDF响应头已收到：'+summary());
       if(!response.ok)throw Error('PDF下载返回HTTP '+http);
-      if(declared!==null&&(!Number.isSafeInteger(declared)||declared>limit))throw Error('PDF超过40MiB读取限制');
       if(/^(text\/html|application\/(?:json|xml)|text\/xml)$/i.test(mime))throw Error('响应为网页或接口数据，并非PDF附件');
-      let data;
+      if(partial&&response.status===206){
+        const m=/^bytes (\d+)-(\d+)\/(\d+)$/i.exec(h('Content-Range')||'');
+        if(encoded||!strong||strong!==partial.etag||!m||Number(m[1])!==received||
+            Number(m[2])!==partial.total-1||Number(m[3])!==partial.total||
+            (declared!==null&&declared!==partial.total-received))
+          throw Error('续传响应的文件标识、范围或长度不一致，拒绝拼接');
+        range=true;total=partial.total;etag=strong;
+      }else if(response.status===200){
+        // A server may ignore Range or the validator may have changed.
+        // Treat 200 as a complete new file, never append it to old bytes.
+        if(partial)onProgress('服务器返回完整文件而非206，丢弃原片段，重新读取完整文件。');
+        chunks=[];received=0;partial=null;etag=strong;
+        total=encoded?null:declared;
+      }else throw Error('不支持的PDF响应状态 '+http);
+      if(total!==null&&(!Number.isSafeInteger(total)||total<5||total>limit))throw Error('PDF文件长度异常或超过40MiB限制');
+      stage='接收PDF响应体';validated=true;resetIdle();
+      onProgress('PDF响应头已收到：'+summary());
       if(response.body&&typeof response.body.getReader==='function'){
-        const chunks=[];let last=0,prefix=[];
+        let last=received,prefix=[];
+        if(received>0)prefix=[37,80,68,70,45];
         reader=response.body.getReader();
         for(;;){
-          const {done,value}=await reader.read();checkActive();
+          network=true;
+          const {done,value}=await reader.read();
+          network=false;checkActive();
           if(done)break;
           if(!(value instanceof Uint8Array))throw Error('PDF响应体不是字节流');
           if(!value.byteLength)continue;
-          received+=value.byteLength;
-          if(received>limit)throw Error('PDF超过40MiB读取限制');
+          if(received+value.byteLength>limit||(total!==null&&received+value.byteLength>total))
+            throw Error('PDF超过40MiB限制或声明长度');
           if(prefix.length<5){
             for(let j=0;j<value.length&&prefix.length<5;j++)prefix.push(value[j]);
             if(prefix.length===5&&String.fromCharCode(...prefix)!=='%PDF-')throw Error('下载内容并非有效PDF文件');
           }
-          resetIdle();
-          chunks.push(value);
-          if(received-last>=262144||last===0){last=received;onProgress('PDF接收进度：'+summary());}
+          received+=value.byteLength;chunks.push(value);resetIdle();
+          if(received-last>=262144){last=received;onProgress('PDF接收进度：'+summary());}
         }
-        data=new Uint8Array(received);
-        let offset=0;for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.byteLength;}
-        chunks.length=0;
       }else{
-        if(declared===null)throw Error('浏览器不支持流式读取且服务器未声明附件大小，无法保证40MiB限制');
-        clearTimeout(idleTimer);
-        data=new Uint8Array(await response.arrayBuffer());checkActive();received=data.length;
-        if(received>limit)throw Error('PDF超过40MiB读取限制');
+        if(partial||total===null)throw Error('非流式浏览器无法安全续传或限制未知长度文件');
+        clearTimeout(idleTimer);network=true;
+        const data=new Uint8Array(await response.arrayBuffer());
+        network=false;checkActive();
+        received=data.length;chunks=[data];
       }
-      stage='检查PDF文件头';
-      if(data.length<5||String.fromCharCode(...data.slice(0,5))!=='%PDF-')throw Error('下载内容并非有效PDF文件');
+      stage='检查PDF完整性';
+      if(total!==null&&received!==total)throw Error('PDF实际长度与声明总长不一致');
+      if(received<5||received>limit)throw Error('PDF文件长度异常');
+      const data=new Uint8Array(received);
+      let offset=0;for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.byteLength;}
+      if(String.fromCharCode(...data.slice(0,5))!=='%PDF-')throw Error('下载内容并非有效PDF文件');
+      const tail=String.fromCharCode(...data.slice(Math.max(0,data.length-2048)));
+      if(!/%%EOF[\x00\t\n\f\r ]*$/.test(tail))throw Error('PDF末尾完整性标记缺失，拒绝解析不完整文件');
+      chunks.length=0;
       return {data,info:summary()};
     };
     let succeeded=false;
     try{
       const deadline=new Promise((_,reject)=>{
-        rejectDeadline=reject;
-        timer=setTimeout(()=>expire('PDF下载总时限超时'),timeoutMs);
-        resetIdle();
+        rejectDeadline=reject;timer=setTimeout(()=>expire('PDF下载总时限超时'),timeoutMs);resetIdle();
       });
-      const result=await Promise.race([work(),deadline]);
-      succeeded=true;
-      return result;
+      const result=await Promise.race([work(),deadline]);succeeded=true;return result;
     }catch(e){
-      const timeout=expired||e.pdfTimedOut===true||e.name==='AbortError';
-      throw Object.assign(Error((timeout?(timeoutReason||'PDF下载超时'):(e.message||'PDF下载失败'))+'（'+summary()+'）'),{pdfTimedOut:timeout,pdfReceived:received});
+      const transient=expired||network||e.name==='AbortError';
+      const resumable=transient&&validated&&range&&!encoded&&!!etag&&Number.isSafeInteger(total)&&received>=5&&received<total;
+      const err=Error((timeoutReason||e.message||'PDF下载失败')+'（'+summary()+'）');
+      err.pdfTransient=transient;
+      err.pdfPartial=resumable?{chunks,received,total,etag}:null;
+      throw err;
     }finally{
       clearTimeout(timer);clearTimeout(idleTimer);
       if(!succeeded)try{controller.abort();}catch{}
@@ -902,18 +928,18 @@ function createAttachmentAudit(env) {
     }
   }
   async function readPdfAttachment(u,onProgress,fetcher,checkIdentity) {
-    const attempts=[];
+    const attempts=[];let partial=null;
     for(let i=0;i<2;i++){
       checkIdentity();
-      onProgress('PDF下载尝试 '+(i+1)+'/2（整次上限180秒，45秒无数据则停止）…');
+      onProgress('PDF下载尝试 '+(i+1)+'/2（'+(partial?'从 '+partial.received+' 字节续传':'完整下载')+'；180秒总时限）…');
       try{
-        const result=await readPdfAttempt(u,onProgress,fetcher,180000);
+        const result=await readPdfAttempt(u,onProgress,fetcher,180000,partial);
         return {...result,attempts};
       }catch(e){
         attempts.push('第'+(i+1)+'次：'+e.message);
-        // Retry only if no payload was received; avoid wasting a large transfer.
-        if(!e.pdfTimedOut||e.pdfReceived!==0||i===1)throw Error(attempts.join('；'));
-        onProgress(attempts.join('；')+'\n尚未接收文件数据，正在对同一附件地址进行一次只读重试…');
+        if(!e.pdfTransient||i===1)throw Error(attempts.join('；'));
+        partial=e.pdfPartial||null;
+        onProgress(attempts.join('；')+'\n'+(partial?'服务器支持Range且提供强文件标识，尝试一次安全续传。':'无法安全续传，丢弃原片段，尝试一次完整重新下载。'));
       }
     }
     throw Error('PDF下载未完成');
@@ -945,7 +971,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.3（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.4（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1146,7 +1172,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.3（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.4（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1323,7 +1349,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.3（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.4（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1388,7 +1414,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.3 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.4 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
