@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · 只读检查
 // @namespace    oa-local-probe
-// @version      0.5.1
+// @version      0.5.2
 // @description  自动遍历当前待办页的发票详情、核验并汇总报告，不填写或提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -592,7 +592,7 @@ function createAttachmentAudit(env) {
   const getSnapshot=env.getSnapshot||snapshot;
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.5.1（只读）'];
+    const lines=['OA 附件核验 v0.5.2（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -654,8 +654,8 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     }
     return [...ids];
   }
-  // Batch mode: use only the verified invoice-list title's existing detail URL.
-  // Never execute inline OA code, construct guessed request URLs or submit forms.
+  // Batch mode: prefer actual list links; fall back to the observed detail route with the verified row ID.
+  // Do not execute inline OA code or submit forms.
   const Batch = (() => {
     const listPath=/^\/workflow\/search\/WFSearchResult\.jsp$/i;
     const detailPath=/^\/workflow\/request\/ManageRequestNoForm\.jsp$/i;
@@ -686,21 +686,38 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const lexer=createDownloadResolver({fileURL:()=>null});
     function titleURLs(node,base,rid) {
       const urls=new Set();
-      for(const attr of ['href','onclick']) {
+      const accept=value=>{if(typeof value==='string'){const url=validateURL(value,base,rid);if(url)urls.add(url);}};
+      for(const attr of ['href','onclick','data-url','data-href','url','_url']) {
         const raw=node.getAttribute(attr)||'';
-        const direct=validateURL(raw,base,rid);if(direct)urls.add(direct);
-        if(!/\bopenFullWindowHaveBarForWFList\s*\(/.test(raw))continue;
+        accept(raw);
+        if(!raw||raw.length>24000)continue;
         try {
           const ts=lexer.tokens(raw);
           for(let i=0;i<ts.length;i++) {
-            if(ts[i].kind!=='id'||ts[i].value!=='openFullWindowHaveBarForWFList'||ts[i+1]?.value!=='(')continue;
-            const arg=lexer.expression(ts,i+2,new LocalMap());
-            if(![',',')'].includes(ts[arg.end]?.value)||typeof arg.value!=='string')continue;
-            const url=validateURL(arg.value,base,rid);if(url)urls.add(url);
+            if(ts[i].kind!=='literal'||typeof ts[i].value!=='string'||!/ManageRequestNoForm\.jsp/i.test(ts[i].value))continue;
+            try {
+              const arg=lexer.expression(ts,i,new LocalMap());
+              if(!ts[arg.end]||[',',')',';','}'].includes(ts[arg.end].value))accept(arg.value);
+            }catch{}
           }
         }catch{}
       }
       return [...urls];
+    }
+    function resolveEntry(row,base,rid) {
+      if(!rid)return {url:'',mode:'',reason:'待办ID未唯一识别'};
+      const nodes=[row,...row.querySelectorAll('a,[onclick],[data-url],[data-href],[url],[_url]')];
+      const urls=[...new Set(nodes.flatMap(n=>titleURLs(n,base,rid)))];
+      const opener=nodes.some(n=>['href','onclick'].some(a=>/\bopenFullWindowHaveBarForWFList\s*\(/.test(n.getAttribute(a)||'')));
+      if(urls.length===1)return {url:urls[0],mode:'列表原始详情链接',reason:''};
+      if(urls.length>1)return {url:'',mode:'',reason:'发现多个不同详情链接，禁止自动选择（'+urls.length+'个）'};
+      if(opener) {
+        const u=new URL('/workflow/request/ManageRequestNoForm.jsp',base);
+        u.searchParams.set('requestid',rid);
+        const url=validateURL(u.href,base,rid);
+        if(url)return {url,mode:'已知详情路径＋待办ID（需进入后确认）',reason:''};
+      }
+      return {url:'',mode:'',reason:'未识别到可验证的详情链接或已知OA标题打开函数（候选节点'+nodes.length+'个）'};
     }
     function scan() {
       const lists=docs(window).filter(({d})=>listPath.test(d.location.pathname));
@@ -714,12 +731,10 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const items=rows.map((row,i)=>{
         const ids=requestIds(row),rid=ids.length===1?ids[0]:'',title=clean(pageText(row)).slice(0,500);
         const dates=[...new Set(pageText(row).match(/\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?/g)||[])];
-        const links=[...row.querySelectorAll('a,[onclick]')].filter(n=>invoice(pageText(n)));
-        const urls=[...new Set(links.flatMap(n=>titleURLs(n,d.location.href,rid)))];
-        return {index:i+1,rid,title,time:dates.length===1?dates[0]:'',url:urls.length===1?urls[0]:'',reason:!rid?'待办ID未唯一识别':urls.length!==1?'未找到唯一可验证的发票详情链接（'+urls.length+'个）':''};
+        return {index:i+1,rid,title,time:dates.length===1?dates[0]:'',...resolveEntry(row,d.location.href,rid)};
       });
       const counts=new LocalMap();for(const x of items)if(x.rid)counts.set(x.rid,(counts.get(x.rid)||0)+1);
-      for(const x of items)if(counts.get(x.rid)>1){x.url='';x.reason='当前列表存在重复单据ID，未自动打开';}
+      for(const x of items)if(counts.get(x.rid)>1){x.url='';x.mode='';x.reason='当前列表存在重复单据ID，未自动打开';}
       return items;
     }
     function identity(d) {
@@ -746,7 +761,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
                 catch(e){last=e.message;if(Date.now()-since>3500)throw Object.assign(Error(last),{confirmed:true});}
               }
             } else last='未找到唯一已加载的bodyiframe';
-          }
+          }else if(d.location.origin===location.origin){last='实际页面路径：'+d.location.pathname+'；尚未进入预期详情页';}
         }catch(e){if(e.confirmed)throw e;last=e.message||last;}
         await delay(350);
       }
@@ -767,7 +782,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.5.1（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.5.2（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；PDF仅核对文件名，邮箱仅核对格式。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -800,6 +815,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
             detail=result.report+'\n邮箱格式核验：'+email.reason;
           }catch(e){detail=e.message||'未知异常';status='未核验';}
         }
+        if(item.mode)detail='打开方式：'+item.mode+'\n'+detail;
         results.push({...item,status,detail});
         progress(report(items,results,started,false));
       }
@@ -808,7 +824,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(popup&&!popup.closed)try{popup.close();}catch{}
       return {text:report(items,results,started,complete,reason),csv:csv(items,results)};
     }
-    return {scan,run,validateURL,titleURLs,emailCheck,report,csv};
+    return {scan,run,validateURL,titleURLs,resolveEntry,emailCheck,report,csv};
   })();
 
   function inspect() {
@@ -926,7 +942,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.5.1（只读）',
+    return ['OA 发票定位 v0.5.2（只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -991,7 +1007,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.5.1';
+    check.textContent = 'OA 发票定位 v0.5.2';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
