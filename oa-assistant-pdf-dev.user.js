@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.6
+// @version      0.6.7
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -971,7 +971,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.6（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.7（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1172,7 +1172,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.6（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.7（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1349,7 +1349,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.6（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.7（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1361,7 +1361,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.6.6（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.6.7（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1445,10 +1445,10 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     });
     parent.postMessage({type:'oa-ocr-ready'},'*');
   }
-  async function previewOcrTest(onProgress){
+  async function previewOcrTest(onProgress,expectedPayer){
     // Manual test only. The expected name is explicitly supplied, never inferred from a filename.
-    const payer=window.prompt('请输入 OA 中的付款方完整名称（本次仅测试，不计入批量通过）');
-    if(!payer?.trim())throw Error('未输入付款方全称，已取消');
+    const payer=String(expectedPayer||'').trim();
+    if(!payer)throw Error('请先填写面板中的付款方全称');
     const candidates=[],seen=new Set();
     function walk(w,depth){if(depth>12||seen.size>=60)return;let d;try{d=w.document;if(!d?.documentElement)return;}catch{return;}if(seen.has(d))return;seen.add(d);
       for(const page of d.querySelectorAll('[data-page-number="1"],#pageContainer1'))for(const c of page.querySelectorAll('canvas'))if(c.width>100&&c.height>100&&!candidates.includes(c))candidates.push(c);
@@ -1477,7 +1477,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       channel.port1.onmessage=async e=>{const m=e.data;if(m?.type==='ready'){try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
         else if(m?.type==='progress')onProgress('手机本地OCR：'+String(m.text).slice(0,100));
         else if(m?.type==='error')done(Error('本地OCR：'+m.message));
-        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);done(null,'OA 首页OCR测试 v0.6.6（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);done(null,'OA 首页OCR测试 v0.6.7（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
       window.addEventListener('message',ready);document.body.append(frame);
     });
   }
@@ -1525,6 +1525,8 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const audit = document.createElement('button');
     const preview = document.createElement('button'); preview.textContent='PDF预览诊断';
     const ocr=document.createElement('button');ocr.textContent='首页OCR测试';
+    const payerLabel=document.createElement('label');payerLabel.textContent='OCR测试付款方全称：';
+    const payerInput=document.createElement('input');payerInput.type='text';payerInput.placeholder='请按OA详情填写完整公司名称';payerInput.setAttribute('aria-label','OCR测试付款方全称');payerInput.style.cssText='box-sizing:border-box;width:100%;font:16px system-ui;padding:8px;margin:4px 0';payerLabel.append(payerInput);
     const batch = document.createElement('button'), stop = document.createElement('button');
     batch.textContent = '批量核验待办'; stop.textContent = '停止'; stop.disabled = true;
     let stopRequested=false,lastCSV='';
@@ -1539,7 +1541,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.6 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.7 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
@@ -1552,7 +1554,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     });
     ocr.addEventListener('click',async()=>{
       ocr.disabled=true;output.style.display='block';toggle.textContent='收起结果';
-      try{output.value=await previewOcrTest(t=>{output.value=t;});status.textContent='OCR测试结束，点复制结果。';}
+      try{output.value=await previewOcrTest(t=>{output.value=t;},payerInput.value);status.textContent='OCR测试结束，点复制结果。';}
       catch(e){output.value='首页OCR测试未完成：'+(e.message||e.name)+'\n未提交审批；未计入批量通过。';status.textContent='测试未完成，请复制结果。';}
       finally{ocr.disabled=false;}
     });
@@ -1604,7 +1606,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }catch(e){output.value+='\n批量核验中止：'+e.message;status.textContent='核验中止，请复制结果。';}
       finally{stop.disabled=true;for(const b of [check,audit,batch,copy])b.disabled=false;}
     });
-    panel.append(batch, stop, audit, check, preview, ocr, copy, exportCSV, toggle, status, output);
+    panel.append(batch, stop, audit, check, preview, ocr, copy, exportCSV, toggle, payerLabel, status, output);
     document.body.append(panel);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once:true});
