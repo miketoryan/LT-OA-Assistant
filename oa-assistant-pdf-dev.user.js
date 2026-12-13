@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.1
-// @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
+// @version      0.7.2
+// @description  增加服务费差额、服务费多行求和及开票项目核验；保留强制PDF正文测试，只读不提交
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -273,9 +273,9 @@ function createAuditCore(pdfRules) {
         }
         if (!candidates.length) { if (priority===0) incomplete=true; return; }
         const totals = candidates.filter(c => c.total);
-        let chosen, note;
+        let chosen, note, kind;
         if (totals.length === 1) {
-          chosen = totals[0]; note = '合计行';
+          chosen = totals[0]; note = '合计行'; kind = 'total';
           if (priority === 0) {
             const details = candidates.filter(c => !c.total);
             if (details.length) {
@@ -288,17 +288,35 @@ function createAuditCore(pdfRules) {
             }
           }
         } else if (!totals.length && candidates.length === 1) {
-          chosen=candidates[0]; note='唯一明细行';
-        } else if (!totals.length && candidates.length >= 2 && priority===0) {
+          chosen=candidates[0]; note='唯一明细行'; kind='detail';
+        } else if (!totals.length && candidates.length >= 2 && (priority===0 || priority===2)) {
           const amount=receivedSum(rows,ri,col,candidates);
-          if (amount === null) { incomplete=true; return; }
-          chosen={...candidates[0],amount}; note=candidates.length+'笔完整实收明细求和（无合计）';
+          if (amount === null) { if(priority===0)incomplete=true; return; }
+          chosen={...candidates[0],amount}; kind='sum';
+          note=candidates.length+'笔完整'+(priority===0?'实收服务费':'服务费')+'明细求和（无合计）';
         } else { if (priority===0) incomplete=true; return; }
         const formulaEvidence = (table.formulas || []).some(pos => pos.col === col && pos.row > ri && pos.row <= candidates[candidates.length-1].row);
-        found.push({priority, amount:chosen.amount, table:ti, sheet:table.name || String(ti+1), head:ri, row:chosen.row, col, note, formulaEvidence});
+        found.push({priority, amount:chosen.amount, table:ti, sheet:table.name || String(ti+1), head:ri, row:chosen.row,
+          end:kind==='sum'?candidates[candidates.length-1].row:chosen.row, kind, col, note, formulaEvidence});
       }));
     });
     if (receivedSeen && incomplete) return fail('实收服务费列存在缺失、断行或合计冲突，不能确认完整金额');
+    // Compare only corresponding values in one table/header block. Never
+    // compare a multi-row sum with a single line or an unrelated worksheet.
+    let gapPairs=0, formulaGap=false;
+    for(const received of found.filter(v=>v.priority===0)) {
+      for(const billed of found.filter(v=>v.priority===2||v.priority===3)) {
+        if(received.table!==billed.table || received.head!==billed.head ||
+            received.kind!==billed.kind || received.row!==billed.row || received.end!==billed.end)continue;
+        if(received.formulaEvidence||billed.formulaEvidence){formulaGap=true;continue;}
+        gapPairs++;
+        const difference=received.amount>=billed.amount?received.amount-billed.amount:billed.amount-received.amount;
+        if(difference>=100n)return {ok:false,code:'FEE_GAP',reason:'应收服务费/服务费与实收服务费差额大于等于1元，转人工核验；'+
+          '工作表「'+received.sheet+'」，'+(billed.priority===3?'应收服务费':'服务费')+'='+display(billed.amount)+
+          '，实收服务费='+display(received.amount)+'，绝对差额='+display(difference)+'元'};
+      }
+    }
+    if(formulaGap)return {ok:false,code:'FEE_GAP_UNCERTAIN',reason:'服务费差额依据包含Excel公式保存值，需复核后才能确认差额'};
     if (!found.length) return fail(headerSeen ? '发现金额表头，但金额无法唯一确定' : '未找到电脑端规则认可的服务费或开票金额列');
     const best=Math.min(...found.map(v=>v.priority));
     if (receivedSeen && best!==0) return fail('存在实收服务费表头但读取失败，不能改用其他列');
@@ -310,6 +328,7 @@ function createAuditCore(pdfRules) {
     // Cached formula values alone cannot establish a fresh calculation.
     if (accepted.some(v=>v.formulaEvidence)) return fail('金额依据包含Excel公式保存值，需在线预览复核，不能直接据此通过');
     return {ok:true,cents:winner.amount,amount:display(winner.amount),
+      gapEvidence:gapPairs?'已核对'+gapPairs+'组同表对应金额，绝对差额均小于1元':'未找到可可靠配对的应收/服务费与实收金额，未完成差额比较',
       source:'工作表「'+winner.sheet+'」，表头行'+(winner.head+1)+'，第'+(winner.col+1)+'列，'+winner.note};
   }
   function keyword(payer) {
@@ -561,12 +580,37 @@ function createAttachmentAudit(env) {
   }
   function controls(e) {return [...e.querySelectorAll('input,textarea,select')].filter(x=>
     !['hidden','password','file','button','submit','reset','checkbox','radio'].includes(x.type));}
+  function readInvoiceProject(d) {
+    try {
+      const labels=[...d.querySelectorAll('td,th')].filter(e=>!hiddenField(e)&&labelText(e)==='开票项目');
+      if(labels.length!==1)throw Error('开票项目标签未唯一定位');
+      const cells=[];
+      for(let cell=labels[0].nextElementSibling;cell;cell=cell.nextElementSibling)
+        if(/^(TD|TH)$/.test(cell.tagName)&&!hiddenField(cell))cells.push(cell);
+      while(cells.length>2) {
+        const last=cells[cells.length-1];
+        if(last.innerText.trim()||last.querySelector('input:not([type="hidden"]),select,textarea,[contenteditable="true"]'))break;
+        cells.pop();
+      }
+      if(cells.length!==2)throw Error('开票项目行的分类和项目名称无法唯一定位');
+      const selects=[...cells[0].querySelectorAll('select')].filter(e=>!hiddenField(e));
+      if(selects.length!==1)throw Error('开票项目分类下拉框无法唯一读取');
+      const options=[...selects[0].options].filter(e=>e.selected);
+      if(options.length!==1)throw Error('开票项目分类没有唯一选中项');
+      if(controls(cells[1]).some(e=>!hiddenField(e)))throw Error('开票项目名称包含未支持的可编辑控件，需人工核实');
+      const category=options[0].textContent.trim(),name=cells[1].innerText.trim();
+      if(!category||!name)throw Error('开票项目分类或名称为空，无法可靠读取');
+      const ok=category==='生产生活服务'&&name==='*信息技术服务*spd管理服务';
+      return {ok,status:ok?'通过':'待退回',category,name,
+        reason:ok?'分类及项目名称与电脑端规则一致':'修改开票项目'};
+    }catch(e){return {ok:false,status:'待核实',category:'',name:'',reason:e.message||'开票项目无法可靠读取'};}
+  }
   function formDiagnostics(d) {
     const fields=[...d.querySelectorAll(fieldSelector)].filter(e=>!e.closest('#oa-mobile-readonly-probe-pdf-dev'));
     const labels=[];
     // Only output short field labels matching a fixed vocabulary; never dump
     // arbitrary form contents, email addresses, IDs, or hidden control values.
-    const hints=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人','客户名称','单位名称','开票单位','发票抬头','开具发票金额','开票金额','发票金额','账单附件及合同','账单附件和合同'];
+    const hints=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人','客户名称','单位名称','开票单位','发票抬头','开具发票金额','开票金额','发票金额','开票项目','账单附件及合同','账单附件和合同'];
     for(const word of hints) {
       const exact=fields.filter(e=>labelText(e)===word);
       if(exact.length)labels.push(word+'（可见'+exact.filter(e=>!hiddenField(e)).length+'／隐藏'+exact.filter(hiddenField).length+'）');
@@ -655,9 +699,10 @@ function createAttachmentAudit(env) {
     if(excels.length!==1)throw Error('附件区需要唯一的Excel明细（当前'+excels.length+'个）');
     const excel=excels[0],source=downloadSource(excel,files,id);
     const pdfSources=pdfs.map(f=>({name:f.name,...downloadSource(f,files,id)}));
-    const key=snapshotKey([id,payer,String(amount),files.map(f=>f.name).sort(),source.urls.slice().sort(),
+    const project=readInvoiceProject(d);
+    const key=snapshotKey([id,payer,String(amount),[project.status,project.category,project.name,project.reason],files.map(f=>f.name).sort(),source.urls.slice().sort(),
       pdfSources.map(f=>[f.name,f.urls.slice().sort()]).sort((a,b)=>a[0].localeCompare(b[0]))]);
-    return {id,payer,amount,pdfs:pdfs.map(f=>f.name),pdfSources,excel:excel.name,source,key,d,w};
+    return {id,payer,amount,project,pdfs:pdfs.map(f=>f.name),pdfSources,excel:excel.name,source,key,d,w};
   }
   const getSnapshot=env.getSnapshot||snapshot;
   // Development-only: force even a correctly named contract through PDF text.
@@ -1008,12 +1053,23 @@ function createAttachmentAudit(env) {
     try{return await inspectBoundPdfPreview(snap,check,onProgress);}catch(e){return {ok:false,reason:e.message||e.name};}
   }
   async function audit(onProgress=()=>{}) {
-    let snap;
-    const lines=['OA 附件核验 v0.7.1（PDF开发版·只读）'];
+    let snap,decision='待核实';
+    const lines=['OA 附件核验 v0.7.2（PDF开发版·只读）','说明栏邮箱：不核验'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
         'PDF：'+snap.pdfs.join(' / '),'Excel：'+snap.excel);
+      const project=snap.project;
+      if(!project)throw Error('开票项目尚未读取，需人工核实');
+      lines.push('开票项目分类：'+(project.category||'未确认'),'开票项目名称：'+(project.name||'未确认'),
+        '开票项目核验：'+project.status+'；'+project.reason);
+      if(!project.ok) {
+        if(project.status==='待退回') {
+          decision='待退回';
+          throw Error('待退回：修改开票项目（只读记录，未填写意见、未执行退回）');
+        }
+        throw Error('开票项目无法核实：'+project.reason);
+      }
       const pdf=AuditCore.matchPdf(snap.payer,snap.pdfs);
       lines.push('实际文件名核验：'+(pdf.ok?'匹配；':'不匹配；')+pdf.reason);
       if(FORCE_PDF_BODY)lines.push('开发测试：强制按文件名不匹配处理，必须执行本条PDF预览首页核验；不修改实际附件。');
@@ -1040,8 +1096,9 @@ function createAttachmentAudit(env) {
       if(getSnapshot().key!==snap.key)throw Error('核验期间详情页面发生变化，结果作废');
       lines.pop();
       lines.push('已读取可见工作表：'+tables.length);
-      if(!result.ok)throw Error('Excel金额无法确认：'+result.reason);
+      if(!result.ok)throw Error((result.code==='FEE_GAP'?'Excel差额核验：':'Excel金额无法确认：')+result.reason);
       lines.push('Excel金额：'+result.amount+' 元','金额来源：'+result.source,
+        '服务费差额核验：'+result.gapEvidence,
         '金额核对：'+(result.cents===snap.amount?'一致':'不一致'));
       if(result.cents!==snap.amount)throw Error('OA金额与Excel金额不一致');
       if(FORCE_PDF_BODY||!pdf.ok){
@@ -1051,15 +1108,20 @@ function createAttachmentAudit(env) {
         if(!body.ok)throw Error('PDF兜底核验未通过或未完成，不能判为通过；具体原因见上方报告');
       }
       if(getSnapshot().key!==snap.key)throw Error('核验结束时单据或材料发生变化');
-      lines.push('核验结果：本次'+(body?'PDF正文':'合同文件名')+'与Excel金额检查通过。','审批状态：未填写意见、未提交审批。');
-      return {ok:true,report:lines.join('\n')};
+      lines.push('核验结果：本次开票项目、'+(body?'PDF正文':'合同文件名')+'与Excel金额检查通过。','审批状态：未填写意见、未提交审批。');
+      return {ok:true,decision:'通过',report:lines.join('\n')};
     } catch(e) {
+      // A project-based return recommendation is valid only for the snapshot
+      // that was read. A changed request/project always needs a fresh check.
+      if(decision==='待退回'&&snap)try{
+        if(getSnapshot().key!==snap.key){decision='待核实';e=Error('核验期间单据、材料或开票项目发生变化，原待退回结果作废');}
+      }catch{decision='待核实';e=Error('核验结束时无法复核单据及开票项目，原待退回结果作废');}
       lines.push('核验结果：未通过或未完成；'+(e.name==='AbortError'?'附件读取超时':e.message),
         '审批状态：未填写意见、未提交审批。');
-      return {ok:false,report:lines.join('\n')};
+      return {ok:false,decision,report:lines.join('\n')};
     }
   }
-  return {cleanPayer,fileName,fileURL,downloadSource,snapshot,audit,formDiagnostics};
+  return {cleanPayer,fileName,fileURL,downloadSource,snapshot,audit,formDiagnostics,readInvoiceProject};
 }
 
 const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,makeDownloadResolver:createDownloadResolver});
@@ -1209,9 +1271,10 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     function report(items,results,started,complete,reason='') {
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
+      const pendingReturn=results.filter(r=>r.status==='待退回（只读）').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.1（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
-        '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
+      return ['OA 批量核验 v0.7.2（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+        '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；待退回（只读）：'+pendingReturn+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；PDF兜底使用本条预览首页文字层／本地OCR。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
         ...items.slice(results.length).map(r=>'['+r.index+'/'+items.length+'] 未核验 | ID：'+(r.rid||'未知')+' | '+r.title)].join('\n');
@@ -1253,7 +1316,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
             const result=await checker.audit(t=>progress(report(items,results,started,false)+'\n\n正在检查 '+item.index+'/'+items.length+'\n'+t));
             if(stopped())throw Error('用户停止，当前核验不计入通过');
             if(checker.snapshot().key!==snap.key)throw Error('单据身份或材料发生变化');
-            status=result.ok?'通过':'待核实';
+            status=result.ok?'通过':result.decision==='待退回'?'待退回（只读）':'待核实';
             detail='详情已打开；单据ID已确认；已执行附件核验。\n'+result.report;
           }
         }catch(e){
@@ -1387,7 +1450,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.7.1（PDF开发版·只读）',
+    return ['OA 发票定位 v0.7.2（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1399,7 +1462,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.7.1（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.7.2（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1537,7 +1600,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       channel.port1.onmessage=async e=>{if(settled)return;const m=e.data;if(m?.type==='ready'){setStage('通信已建立，传递首页和校验后的依赖',15000);try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
         else if(m?.type==='progress')setStage(String(m.text).slice(0,100),/recognizing|开始识别/.test(String(m.text))?90000:45000);
         else if(m?.type==='error')done(Error('本地OCR：'+m.message));
-        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.1（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.2（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
       window.addEventListener('message',ready);setStage('等待隔离页面启动',15000);document.body.append(frame);
     });
   }
@@ -1601,7 +1664,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.1 PDF测试';
+    check.textContent = 'OA 发票定位 v0.7.2 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
