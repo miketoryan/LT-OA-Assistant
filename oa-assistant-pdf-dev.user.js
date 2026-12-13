@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.8
+// @version      0.6.9
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -971,7 +971,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.8（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.9（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1172,7 +1172,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.8（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.9（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1349,7 +1349,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.8（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.9（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1361,7 +1361,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.6.8（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.6.9（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1442,7 +1442,14 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
           const m=event.data;progress('独立环境收到首页图像，加载OCR接口');
           const script=document.createElement('script');script.src=blob(m.api,'application/javascript');
           await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('OCR接口加载失败'));document.body.append(script);});
-          const workerUrl=blob(new Blob([m.core,'\n;',m.worker],{type:'application/javascript'}),'application/javascript');
+          // Tesseract.js 6.0.1 correctly loads object language data under .code,
+          // but its initialize handler erroneously uses .data as the language name.
+          // Patch only this exact fragment of the hash-verified Worker.
+          const workerText=new TextDecoder().decode(m.worker);
+          const faulty='.map((function(t){return"string"==typeof t?t:t.data})).join("+")';
+          if(workerText.split(faulty).length!==2)throw Error('OCR Worker语言适配片段不唯一，拒绝执行');
+          const fixedWorker=workerText.replace(faulty,faulty.replace('t.data','t.code'));
+          const workerUrl=blob(new Blob([m.core,'\n;',fixedWorker],{type:'application/javascript'}),'application/javascript');
           progress('OCR接口就绪，初始化Worker与中文模型');
           worker=await Tesseract.createWorker([{code:'chi_sim',data:new Uint8Array(m.model)}],1,{workerPath:workerUrl,workerBlobURL:false,cacheMethod:'none',errorHandler:e=>fail('OCR引擎错误：'+String(e?.message||e).slice(0,180)),logger:x=>port.postMessage({type:'progress',text:String(x.status||'')+' '+Math.round((x.progress||0)*100)+'%'})});
           progress('中文模型初始化完成，设置识别参数');
@@ -1492,7 +1499,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       channel.port1.onmessage=async e=>{if(settled)return;const m=e.data;if(m?.type==='ready'){setStage('通信已建立，传递首页和校验后的依赖',15000);try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
         else if(m?.type==='progress')setStage(String(m.text).slice(0,100),/recognizing|开始识别/.test(String(m.text))?90000:45000);
         else if(m?.type==='error')done(Error('本地OCR：'+m.message));
-        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);done(null,'OA 首页OCR测试 v0.6.8（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);done(null,'OA 首页OCR测试 v0.6.9（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
       window.addEventListener('message',ready);setStage('等待隔离页面启动',15000);document.body.append(frame);
     });
   }
@@ -1556,7 +1563,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.8 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.9 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
