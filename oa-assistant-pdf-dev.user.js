@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.1
+// @version      0.6.2
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -721,11 +721,22 @@ function createAttachmentAudit(env) {
     }finally{if(task)try{const cleanup=task.destroy();if(cleanup&&typeof cleanup.catch==='function')cleanup.catch(()=>{});}catch{}}
   }
   async function readPdfAttempt(u,onProgress,fetcher,timeoutMs) {
-    const limit=15*1024*1024,controller=new AbortController();
-    let stage='等待OA响应头',received=0,declared=null,http='',mime='',timer,reader=null,expired=false;
+    const limit=40*1024*1024,controller=new AbortController();
+    let stage='等待OA响应头',received=0,declared=null,http='',mime='',timer,idleTimer,reader=null,expired=false,timeoutReason='';
+    let rejectDeadline;
     const summary=()=>stage+'；已接收 '+received+' 字节'+(declared!==null?'／声明 '+declared+' 字节':'')+
       (http?'；HTTP '+http:'')+(mime?'；类型 '+mime:'');
-    const checkActive=()=>{if(expired)throw Object.assign(Error('PDF下载超时'),{pdfTimedOut:true});};
+    const checkActive=()=>{if(expired)throw Object.assign(Error(timeoutReason||'PDF下载超时'),{pdfTimedOut:true});};
+    function expire(reason){
+      if(expired)return;
+      expired=true;timeoutReason=reason;
+      rejectDeadline(Object.assign(Error(reason),{pdfTimedOut:true}));
+      try{controller.abort();}catch{}
+    }
+    function resetIdle(){
+      clearTimeout(idleTimer);
+      idleTimer=setTimeout(()=>expire(stage==='等待OA响应头'?'等待OA响应头超时（45秒）':'PDF传输停滞（45秒无新数据）'),45000);
+    }
     const work=async()=>{
       const response=await fetcher(u,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:controller.signal});
       checkActive();
@@ -734,67 +745,78 @@ function createAttachmentAudit(env) {
       const rawLength=response.headers.get('Content-Length');
       if(rawLength!==null&&/^\d+$/.test(rawLength))declared=Number(rawLength);
       stage='接收PDF响应体';
+      resetIdle();
       onProgress('PDF响应头已收到：'+summary());
       if(!response.ok)throw Error('PDF下载返回HTTP '+http);
-      if(declared!==null&&(!Number.isSafeInteger(declared)||declared>limit))throw Error('PDF超过15MB读取限制');
+      if(declared!==null&&(!Number.isSafeInteger(declared)||declared>limit))throw Error('PDF超过40MiB读取限制');
       if(/^(text\/html|application\/(?:json|xml)|text\/xml)$/i.test(mime))throw Error('响应为网页或接口数据，并非PDF附件');
       let data;
       if(response.body&&typeof response.body.getReader==='function'){
-        const chunks=[];let last=0;
+        const chunks=[];let last=0,prefix=[];
         reader=response.body.getReader();
         for(;;){
           const {done,value}=await reader.read();checkActive();
           if(done)break;
           if(!(value instanceof Uint8Array))throw Error('PDF响应体不是字节流');
+          if(!value.byteLength)continue;
           received+=value.byteLength;
-          if(received>limit)throw Error('PDF超过15MB读取限制');
+          if(received>limit)throw Error('PDF超过40MiB读取限制');
+          if(prefix.length<5){
+            for(let j=0;j<value.length&&prefix.length<5;j++)prefix.push(value[j]);
+            if(prefix.length===5&&String.fromCharCode(...prefix)!=='%PDF-')throw Error('下载内容并非有效PDF文件');
+          }
+          resetIdle();
           chunks.push(value);
           if(received-last>=262144||last===0){last=received;onProgress('PDF接收进度：'+summary());}
         }
         data=new Uint8Array(received);
         let offset=0;for(const chunk of chunks){data.set(chunk,offset);offset+=chunk.byteLength;}
+        chunks.length=0;
       }else{
-        if(declared===null)throw Error('浏览器不支持流式读取且服务器未声明附件大小，无法保证15MB限制');
+        if(declared===null)throw Error('浏览器不支持流式读取且服务器未声明附件大小，无法保证40MiB限制');
+        clearTimeout(idleTimer);
         data=new Uint8Array(await response.arrayBuffer());checkActive();received=data.length;
-        if(received>limit)throw Error('PDF超过15MB读取限制');
+        if(received>limit)throw Error('PDF超过40MiB读取限制');
       }
       stage='检查PDF文件头';
       if(data.length<5||String.fromCharCode(...data.slice(0,5))!=='%PDF-')throw Error('下载内容并非有效PDF文件');
       return {data,info:summary()};
     };
+    let succeeded=false;
     try{
       const deadline=new Promise((_,reject)=>{
-        timer=setTimeout(()=>{
-          expired=true;
-          reject(Object.assign(Error('PDF下载超时'),{pdfTimedOut:true}));
-          try{controller.abort();}catch{}
-        },timeoutMs);
+        rejectDeadline=reject;
+        timer=setTimeout(()=>expire('PDF下载总时限超时'),timeoutMs);
+        resetIdle();
       });
-      return await Promise.race([work(),deadline]);
+      const result=await Promise.race([work(),deadline]);
+      succeeded=true;
+      return result;
     }catch(e){
       const timeout=expired||e.pdfTimedOut===true||e.name==='AbortError';
-      throw Object.assign(Error((timeout?'PDF下载超时':(e.message||'PDF下载失败'))+'（'+summary()+'）'),{pdfTimedOut:timeout});
+      throw Object.assign(Error((timeout?(timeoutReason||'PDF下载超时'):(e.message||'PDF下载失败'))+'（'+summary()+'）'),{pdfTimedOut:timeout,pdfReceived:received});
     }finally{
-      clearTimeout(timer);
+      clearTimeout(timer);clearTimeout(idleTimer);
+      if(!succeeded)try{controller.abort();}catch{}
       if(reader){
-        try{const canceled=reader.cancel();if(canceled&&typeof canceled.catch==='function')canceled.catch(()=>{});}catch{}
+        if(!succeeded)try{const canceled=reader.cancel();if(canceled&&typeof canceled.catch==='function')canceled.catch(()=>{});}catch{}
         try{reader.releaseLock();}catch{}
       }
-      if(expired)try{controller.abort();}catch{}
     }
   }
   async function readPdfAttachment(u,onProgress,fetcher,checkIdentity) {
-    const limits=[45000,75000],attempts=[];
-    for(let i=0;i<limits.length;i++){
+    const attempts=[];
+    for(let i=0;i<2;i++){
       checkIdentity();
-      onProgress('PDF下载尝试 '+(i+1)+'/2（整次上限 '+limits[i]/1000+' 秒）…');
+      onProgress('PDF下载尝试 '+(i+1)+'/2（整次上限180秒，45秒无数据则停止）…');
       try{
-        const result=await readPdfAttempt(u,onProgress,fetcher,limits[i]);
+        const result=await readPdfAttempt(u,onProgress,fetcher,180000);
         return {...result,attempts};
       }catch(e){
         attempts.push('第'+(i+1)+'次：'+e.message);
-        if(!e.pdfTimedOut||i===limits.length-1)throw Error(attempts.join('；'));
-        onProgress(attempts.join('；')+'\n正在对同一附件地址进行一次只读重试…');
+        // Retry only if no payload was received; avoid wasting a large transfer.
+        if(!e.pdfTimedOut||e.pdfReceived!==0||i===1)throw Error(attempts.join('；'));
+        onProgress(attempts.join('；')+'\n尚未接收文件数据，正在对同一附件地址进行一次只读重试…');
       }
     }
     throw Error('PDF下载未完成');
@@ -816,14 +838,16 @@ function createAttachmentAudit(env) {
     const data=downloaded.data;
     if(getSnapshot().key!==snap.key)throw Error('PDF读取期间单据或附件发生变化');
     onProgress('PDF下载成功（'+data.length+'字节），开始正文提取…');
-    const extracted=await (env.extractPdf||extractPdf)(data,onProgress);
+    let extracted;
+    try{extracted=await (env.extractPdf||extractPdf)(data,onProgress);}
+    catch(e){throw Error('PDF下载成功（'+data.length+'字节）；正文解析失败：'+(e.message||e.name||'未知错误'));}
     if(getSnapshot().key!==snap.key)throw Error('PDF识别期间单据或附件发生变化');
     const result=bodyEvidence(snap.payer,extracted.pages);
     return {...result,reason:(downloaded.attempts.length?downloaded.attempts.join('；')+'；重试成功；':'')+'PDF下载成功（'+data.length+'字节）；已提取'+extracted.pages.length+'/'+extracted.total+'页；'+result.reason};
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.1（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.2（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1024,7 +1048,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.1（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.2（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1201,7 +1225,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.1（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.2（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1266,7 +1290,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.1 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.2 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
