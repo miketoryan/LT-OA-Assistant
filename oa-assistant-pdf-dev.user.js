@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.6.5
+// @version      0.6.6
 // @description  PDF正文识别测试版；强制模拟文件名不匹配，只读核验，不提交审批
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -971,7 +971,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.6.5（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.6.6（PDF开发版·只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1172,7 +1172,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.6.5（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.6.6（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；OCR尚未集成。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1349,7 +1349,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.6.5（PDF开发版·只读）',
+    return ['OA 发票定位 v0.6.6（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1361,7 +1361,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.6.5（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.6.6（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1394,6 +1394,94 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     return lines.concat(['可读取页面：'+seen.size+'；无法读取页面：'+blocked,
       '仅统计结构与一个画布像素的读取权限，不读取或上传合同正文、图片、账号、Cookie；未提交审批。']).join('\n');
   }
+  function ocrNameMatch(text,payer){
+    const compact=s=>String(s||'').normalize('NFKC').replace(/\s|[\u200b-\u200d\ufeff]/g,'');
+    const p=compact(payer);return p.length>=4&&p.length<=200&&compact(text).includes(p);
+  }
+  function ocrSha256(bytes){
+    const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    const h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19],n=bytes.length;
+    const data=new Uint8Array(Math.ceil((n+9)/64)*64);data.set(bytes);data[n]=128;
+    const view=new DataView(data.buffer);view.setUint32(data.length-8,Math.floor(n/0x20000000));view.setUint32(data.length-4,(n*8)>>>0);
+    const r=(x,n)=>(x>>>n)|(x<<(32-n)),w=new Uint32Array(64);
+    for(let off=0;off<data.length;off+=64){
+      for(let i=0;i<16;i++)w[i]=view.getUint32(off+i*4);
+      for(let i=16;i<64;i++){const a=w[i-15],b=w[i-2];w[i]=w[i-16]+(r(a,7)^r(a,18)^(a>>>3))+w[i-7]+(r(b,17)^r(b,19)^(b>>>10));}
+      let [a,b,c,d,e,f,g,z]=h;
+      for(let i=0;i<64;i++){const t=(z+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[i]+w[i])|0;const u=((r(a,2)^r(a,13)^r(a,22))+((a&b)^(a&c)^(b&c)))|0;z=g;g=f;f=e;e=(d+t)|0;d=c;c=b;b=a;a=(t+u)|0;}
+      [a,b,c,d,e,f,g,z].forEach((v,i)=>h[i]=(h[i]+v)|0);
+    }
+    return h.map(x=>(x>>>0).toString(16).padStart(8,'0')).join('');
+  }
+  async function loadOcrAsset(url,hash,limit){
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),90000);
+    try{const r=await fetch(url,{credentials:'omit',redirect:'error',signal:controller.signal});if(!r.ok)throw Error('OCR资源HTTP '+r.status);
+      const data=await AuditCore.readLimited(r.body,limit);if(ocrSha256(data)!==hash)throw Error('OCR资源校验失败，拒绝执行');return data;
+    }finally{clearTimeout(timer);}
+  }
+  function ocrSandboxBootstrap(){
+    let init=false;
+    window.addEventListener('message',event=>{
+      if(init||event.source!==parent||event.data?.type!=='oa-ocr-init'||event.ports.length!==1)return;
+      init=true;const port=event.ports[0];let started=false;
+      port.onmessage=async event=>{
+        if(started||event.data?.type!=='run')return;started=true;
+        let worker;const urls=[];
+        const blob=(data,type)=>{const u=URL.createObjectURL(new Blob([data],{type}));urls.push(u);return u;};
+        try{
+          const m=event.data;
+          const script=document.createElement('script');script.src=blob(m.api,'application/javascript');
+          await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=()=>reject(Error('OCR接口加载失败'));document.body.append(script);});
+          const workerUrl=blob(new Blob([m.core,'\n;',m.worker],{type:'application/javascript'}),'application/javascript');
+          worker=await Tesseract.createWorker([{code:'chi_sim',data:new Uint8Array(m.model)}],1,{workerPath:workerUrl,workerBlobURL:false,cacheMethod:'none',logger:x=>port.postMessage({type:'progress',text:String(x.status||'')+' '+Math.round((x.progress||0)*100)+'%'})});
+          await worker.setParameters({tessedit_pageseg_mode:'6'});
+          const result=await worker.recognize(new Blob([m.image],{type:'image/png'}));
+          const text=result.data.text||'';
+          port.postMessage({type:'result',text:text.slice(0,100000),confidence:Number(result.data.confidence)||0});
+        }catch(e){port.postMessage({type:'error',message:String(e.message||e.name).slice(0,300)});}
+        finally{if(worker)try{await worker.terminate();}catch{}for(const u of urls)URL.revokeObjectURL(u);port.close();}
+      };
+      port.postMessage({type:'ready'});
+    });
+    parent.postMessage({type:'oa-ocr-ready'},'*');
+  }
+  async function previewOcrTest(onProgress){
+    // Manual test only. The expected name is explicitly supplied, never inferred from a filename.
+    const payer=window.prompt('请输入 OA 中的付款方完整名称（本次仅测试，不计入批量通过）');
+    if(!payer?.trim())throw Error('未输入付款方全称，已取消');
+    const candidates=[],seen=new Set();
+    function walk(w,depth){if(depth>12||seen.size>=60)return;let d;try{d=w.document;if(!d?.documentElement)return;}catch{return;}if(seen.has(d))return;seen.add(d);
+      for(const page of d.querySelectorAll('[data-page-number="1"],#pageContainer1'))for(const c of page.querySelectorAll('canvas'))if(c.width>100&&c.height>100&&!candidates.includes(c))candidates.push(c);
+      for(const f of d.querySelectorAll('iframe,frame'))try{walk(f.contentWindow,depth+1);}catch{}
+    }walk(window,0);
+    if(candidates.length!==1)throw Error('需唯一的预览首页画布，当前 '+candidates.length+' 个；请在PDF预览页面运行');
+    const original=candidates[0],w=original.width,h=original.height;
+    if(w*h>24000000)throw Error('首页画布超过2400万像素限制');
+    const scale=Math.min(1,2200/w,3000/h,Math.sqrt(6000000/(w*h)));
+    const c=document.createElement('canvas');c.width=Math.round(w*scale);c.height=Math.round(h*scale);
+    const ctx=c.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(original,0,0,c.width,c.height);
+    const image=await new Promise((resolve,reject)=>c.toBlob(b=>b?resolve(b):reject(Error('无法取得首页图像')),'image/png'));
+    c.width=c.height=1;if(image.size>12*1024*1024)throw Error('首页图像超过12MiB');
+    onProgress('正在加载并校验本地OCR依赖（不发送合同图像）…');
+    const base='https://cdn.jsdelivr.net/';
+    const specs=[['npm/tesseract.js@6.0.1/dist/tesseract.min.js','10fff78484067759c43028a02a72d76d0b90eb17302bb23b58a9ec5410bc928b',100000],['npm/tesseract.js@6.0.1/dist/worker.min.js','38645599043239c0eb6db08a6504a92dcdc292200535f3e9339cd77c4443b842',200000],['npm/tesseract.js-core@6.0.0/tesseract-core-lstm.wasm.js','775a35df6f2ae100e02609443e6bd5cafcd07983dd6175454ca4a432a7730687',6000000],['gh/naptha/tessdata@gh-pages/4.0.0_best_int/chi_sim.traineddata.gz','b8a23f10c7de500891eb458a8adc9cc58ab7f242f08b7d149f5e9aea4ad5db7c',4000000]];
+    const assets=[];for(let i=0;i<specs.length;i++){onProgress('加载并校验OCR资源 '+(i+1)+'/4…');assets.push(await loadOcrAsset(base+specs[i][0],specs[i][1],specs[i][2]));}
+    const frame=document.createElement('iframe');frame.sandbox='allow-scripts';frame.style.display='none';
+    const policy="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src blob:; img-src blob: data:; form-action 'none'; base-uri 'none'";
+    frame.srcdoc='<meta http-equiv="Content-Security-Policy" content="'+policy+'"><body><script>('+ocrSandboxBootstrap.toString()+')();<'+ '/script>';
+    return new Promise((resolve,reject)=>{
+      const channel=new MessageChannel();let sent=false;
+      const done=(err,result)=>{clearTimeout(timer);window.removeEventListener('message',ready);channel.port1.close();channel.port2.close();frame.remove();err?reject(err):resolve(result);};
+      const timer=setTimeout(()=>done(Error('首页OCR超过150秒，已销毁识别环境')),150000);
+      function ready(e){if(e.source!==frame.contentWindow||e.origin!=='null'||e.data?.type!=='oa-ocr-ready'||sent)return;sent=true;frame.contentWindow.postMessage({type:'oa-ocr-init'},'*',[channel.port2]);}
+      channel.port1.onmessage=async e=>{const m=e.data;if(m?.type==='ready'){try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
+        else if(m?.type==='progress')onProgress('手机本地OCR：'+String(m.text).slice(0,100));
+        else if(m?.type==='error')done(Error('本地OCR：'+m.message));
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);done(null,'OA 首页OCR测试 v0.6.6（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+      window.addEventListener('message',ready);document.body.append(frame);
+    });
+  }
+
   async function copyReport(output, status) {
     let selected = false;
     const select = () => {
@@ -1436,6 +1524,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const copy = document.createElement('button');
     const audit = document.createElement('button');
     const preview = document.createElement('button'); preview.textContent='PDF预览诊断';
+    const ocr=document.createElement('button');ocr.textContent='首页OCR测试';
     const batch = document.createElement('button'), stop = document.createElement('button');
     batch.textContent = '批量核验待办'; stop.textContent = '停止'; stop.disabled = true;
     let stopRequested=false,lastCSV='';
@@ -1446,11 +1535,11 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     status.setAttribute('aria-live', 'polite');
     status.style.cssText = 'font:14px system-ui;margin-top:6px';
     copy.textContent = '复制结果';
-    for (const button of [check, audit, batch, stop, copy, toggle, exportCSV, preview]) {
+    for (const button of [check, audit, batch, stop, copy, toggle, exportCSV, preview, ocr]) {
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.6.5 PDF测试';
+    check.textContent = 'OA 发票定位 v0.6.6 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
@@ -1460,6 +1549,12 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       try { output.value = inspect(); } catch (e) { output.value = '检查异常：' + e.name; }
       output.style.display = 'block'; toggle.textContent = '收起结果';
       status.textContent = '结果已生成，点“复制结果”。';
+    });
+    ocr.addEventListener('click',async()=>{
+      ocr.disabled=true;output.style.display='block';toggle.textContent='收起结果';
+      try{output.value=await previewOcrTest(t=>{output.value=t;});status.textContent='OCR测试结束，点复制结果。';}
+      catch(e){output.value='首页OCR测试未完成：'+(e.message||e.name)+'\n未提交审批；未计入批量通过。';status.textContent='测试未完成，请复制结果。';}
+      finally{ocr.disabled=false;}
     });
     preview.addEventListener('click', () => {
       try { output.value=previewDiagnostics(window); } catch(e) { output.value='预览诊断失败：'+e.name; }
@@ -1509,7 +1604,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }catch(e){output.value+='\n批量核验中止：'+e.message;status.textContent='核验中止，请复制结果。';}
       finally{stop.disabled=true;for(const b of [check,audit,batch,copy])b.disabled=false;}
     });
-    panel.append(batch, stop, audit, check, preview, copy, exportCSV, toggle, status, output);
+    panel.append(batch, stop, audit, check, preview, ocr, copy, exportCSV, toggle, status, output);
     document.body.append(panel);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once:true});
