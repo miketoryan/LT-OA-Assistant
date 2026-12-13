@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.4
-// @description  优先原手机批量路径，兼容本条bodyiframe内部继承来源的业务表单；保留三项规则及PDF测试，只读不提交
+// @version      0.7.5
+// @description  从列表实际打开函数保留完整详情参数；允许已验证的空isSubmitDirect标志，继续只读及PDF正文测试
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -1143,7 +1143,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap,decision='待核实';
-    const lines=['OA 附件核验 v0.7.4（PDF开发版·只读）','说明栏邮箱：不核验'];
+    const lines=['OA 附件核验 v0.7.5（PDF开发版·只读）','说明栏邮箱：不核验'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1257,10 +1257,101 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(u.origin!==location.origin||u.username||u.password||!detailPath.test(u.pathname)||u.hash)return null;
       const ids=[...u.searchParams].filter(([k])=>/^(request[_-]?id|req[_-]?id)$/i.test(k));
       if(ids.length!==1||!/^\d{1,18}$/.test(ids[0][1])||ids[0][1].replace(/^0+(?=\d)/,'')!==rid)return null;
-      if([...u.searchParams.keys()].some(k=>/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k)))return null;
+      if([...u.searchParams].some(([k,v])=>/^isSubmitDirect$/i.test(k)?v!=='':/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k)))return null;
       return u.href;
     }
     const lexer=createDownloadResolver({fileURL:()=>null});
+    // Read the real list opener without executing it. Only literal arguments,
+    // parameters and unconditional string/number assignments are interpreted.
+    function workflowURLs(handler,w,base,rid) {
+      const urls=new Set(),diagnostics=[];
+      const scopeMap=()=>new LocalMap([['true',true],['false',false],['null',null]]);
+      try {
+        const ts=lexer.tokens(handler);
+        for(let call=0;call<ts.length;call++) {
+          if(ts[call].value!=='openFullWindowHaveBarForWFList'||ts[call+1]?.value!=='(')continue;
+          let owner=w;
+          const receiver=[];
+          for(let j=call-1;j>=1&&ts[j].value==='.';j-=2){
+            const part=ts[j-1].value;
+            if(!['window','parent','top'].includes(part))throw Error('列表打开函数接收者无法确认');
+            receiver.unshift(part);
+          }
+          for(const part of receiver){if(part==='parent')owner=owner.parent;else if(part==='top')owner=owner.top;}
+          let p=call+2;const args=[];
+          while(ts[p]&&ts[p].value!==')') {
+            const r=lexer.expression(ts,p,scopeMap());args.push(r.value);p=r.end;
+            if(ts[p]?.value===',')p++;else if(ts[p]?.value!==')')throw Error('列表打开参数不是可确认的常量');
+          }
+          if(ts[p]?.value!==')'||args.length>16)throw Error('列表打开参数数量或括号异常');
+          const descriptor=Object.getOwnPropertyDescriptor(owner,'openFullWindowHaveBarForWFList');
+          if(typeof descriptor?.value!=='function')throw Error('无法只读取实际列表打开函数定义');
+          const body=lexer.tokens(Function.prototype.toString.call(descriptor.value));
+          p=0;if(body[p++]?.value!=='function')throw Error('列表函数形式暂不支持');
+          if(body[p]?.kind==='id')p++;
+          if(body[p++]?.value!=='(')throw Error('列表函数形参无法识别');
+          const params=[];
+          while(body[p]&&body[p].value!==')') {
+            if(body[p].kind!=='id')throw Error('列表函数使用了未支持的形参');
+            params.push(body[p++].value);
+            if(body[p]?.value===',')p++;else if(body[p]?.value!==')')throw Error('列表函数形参不完整');
+          }
+          p++;if(body[p++]?.value!=='{'||body[body.length-1]?.value!=='}')throw Error('列表函数体无法识别');
+          const code=body.slice(p,-1),scope=scopeMap(),unknown=new Set(),depths=[];
+          params.forEach((name,i)=>{if(i<args.length)scope.set(name,args[i]);else unknown.add(name);});
+          let depth=0,paren=0;
+          // Conditional/local callback writes are never treated as known values.
+          for(let i=0;i<code.length;i++){
+            const t=code[i];depths[i]={depth,paren};
+            if(['for','while','do','switch','try','with','eval'].includes(t.value))throw Error('列表函数含未支持的动态控制流程');
+            if(t.value==='if'){
+              let q=i+1,level=0;
+              if(code[q]?.value!=='(')throw Error('列表函数条件无法识别');
+              do{if(code[q]?.value==='(')level++;if(code[q]?.value===')')level--;q++;}while(q<code.length&&level);
+              if(code[q]?.value!=='{')for(let j=q;j<code.length&&code[j].value!==';';j++){
+                if(code[j].kind==='id'&&code[j-1]?.value!=='.'&&['=','+=','-=','*=','/=','++','--'].includes(code[j+1]?.value))unknown.add(code[j].value);
+              }
+            }
+            if(t.value==='else'&&!['{','if'].includes(code[i+1]?.value))for(let j=i+1;j<code.length&&code[j].value!==';';j++){
+              if(code[j].kind==='id'&&code[j-1]?.value!=='.'&&['=','+=','-=','*=','/=','++','--'].includes(code[j+1]?.value))unknown.add(code[j].value);
+            }
+            if(t.kind==='id'&&code[i-1]?.value!=='.'&&['=','+=','-=','*=','/=','++','--'].includes(code[i+1]?.value)&&(depth>0||paren>0))unknown.add(t.value);
+            if(t.kind==='id'&&code[i-1]?.value!=='.'&&['-=','*=','/=','++','--'].includes(code[i+1]?.value))unknown.add(t.value);
+            if(t.kind==='id'&&['++','--'].includes(code[i-1]?.value))unknown.add(t.value);
+            if(t.value==='{')depth++;if(t.value==='}')depth--;
+            if(t.value==='(')paren++;if(t.value===')')paren--;
+          }
+          const known={has:name=>scope.has(name)&&!unknown.has(name),get:name=>scope.get(name)};
+          const boundary=t=>!t||[';',',',')','}',']'].includes(t.value);
+          for(let i=0;i<code.length;i++){
+            const t=code[i],op=code[i+1]?.value;
+            if(t.kind==='id'&&code[i-1]?.value!=='.'&&depths[i].depth===0&&depths[i].paren===0&&['=','+='].includes(op)){
+              try{
+                const r=lexer.expression(code,i+2,known);
+                if(!boundary(code[r.end]))throw Error('表达式不完整');
+                if(unknown.has(t.value))continue;
+                let value=r.value;
+                if(op==='+='){
+                  if(!known.has(t.value))throw Error('追加参数的原值不明确');
+                  const prior=known.get(t.value);value=typeof prior==='number'&&typeof value==='number'?prior+value:String(prior)+String(value);
+                }
+                if(String(value).length>8192)throw Error('列表地址过长');
+                scope.set(t.value,value);
+              }catch{unknown.add(t.value);}
+            }
+            if(t.kind!=='id'||!['openFullWindowHaveBar','openFullWindow','open'].includes(t.value)||code[i+1]?.value!=='(')continue;
+            if(code[i-1]?.value==='.'&&!['window','parent','top'].includes(code[i-2]?.value))continue;
+            try{
+              const r=lexer.expression(code,i+2,known);
+              if(![',',')'].includes(code[r.end]?.value)||typeof r.value!=='string')continue;
+              const url=validateURL(r.value,base,rid);if(url)urls.add(url);
+            }catch{}
+          }
+          diagnostics.push(urls.size?'已静态读取实际列表打开函数的完整地址':'实际列表函数未能静态推导唯一完整入口');
+        }
+      }catch(e){urls.clear();diagnostics.push('列表函数解析限制：'+e.message);}
+      return {urls:[...urls],diagnostics:[...new Set(diagnostics)]};
+    }
     function titleURLs(node,base,rid) {
       const urls=new Set();
       const accept=value=>{if(typeof value==='string'){const url=validateURL(value,base,rid);if(url)urls.add(url);}};
@@ -1289,10 +1380,19 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(urls.length===1)return {url:urls[0],mode:'列表原始详情链接',reason:''};
       if(urls.length>1)return {url:'',mode:'',reason:'发现多个不同详情链接，禁止自动选择（'+urls.length+'个）'};
       if(opener) {
+        const nativeURLs=new Set(),diagnostics=[];
+        for(const node of nodes)for(const attr of ['href','onclick']){
+          const handler=node.getAttribute(attr)||'';
+          if(!/\bopenFullWindowHaveBarForWFList\s*\(/.test(handler))continue;
+          const result=workflowURLs(handler,node.ownerDocument.defaultView,base,rid);
+          result.urls.forEach(url=>nativeURLs.add(url));diagnostics.push(...result.diagnostics);
+        }
+        if(nativeURLs.size===1)return {url:[...nativeURLs][0],mode:'列表原始打开函数（保留完整参数）',reason:''};
+        if(nativeURLs.size>1)return {url:'',mode:'',reason:'实际列表函数给出多个不同详情入口，禁止自动选择'};
         const u=new URL('/workflow/request/ManageRequestNoForm.jsp',base);
         u.searchParams.set('requestid',rid);
         const url=validateURL(u.href,base,rid);
-        if(url)return {url,mode:'已知详情路径＋待办ID（需进入后确认）',reason:''};
+        if(url)return {url,mode:'已知详情路径＋待办ID（需进入后确认）',reason:[...new Set(diagnostics)].join('；')};
       }
       return {url:'',mode:'',reason:'未识别到可验证的详情链接或已知OA标题打开函数（候选节点'+nodes.length+'个）'};
     }
@@ -1363,7 +1463,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const manual=results.filter(r=>r.status==='待核实').length;
       const pendingReturn=results.filter(r=>r.status==='待退回（只读）').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.4（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.5（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；待退回（只读）：'+pendingReturn+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；PDF兜底使用本条预览首页文字层／本地OCR。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1415,6 +1515,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
             (e.name==='SecurityError'?'浏览器拒绝读取详情内嵌页；':'')+(e.message||e.name||'未知异常');
         }
         finally{if(frame)try{frame.remove();}catch{}}
+        if(item.reason&&item.url)detail='入口诊断：'+item.reason+'\n'+detail;
         if(item.mode)detail='打开方式：页面内嵌；'+item.mode+'\n'+detail;
         results.push({...item,status,detail});progress(report(items,results,started,false));
       }
@@ -1422,7 +1523,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(!complete&&!reason)reason=stopped()?'用户停止':'批次中断';
       return {text:report(items,results,started,complete,reason),csv:csv(items,results)};
     }
-    return {scan,run,ready,validateURL,titleURLs,resolveEntry,report,csv};
+    return {scan,run,ready,validateURL,titleURLs,resolveEntry,report,csv,workflowURLs};
   })();
 
   function inspect() {
@@ -1540,7 +1641,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for (const child of children) visit(child, depth + 1);
     }
     visit(window, 0);
-    return ['OA 发票定位 v0.7.4（PDF开发版·只读）',
+    return ['OA 发票定位 v0.7.5（PDF开发版·只读）',
       '读取页面：' + seen.size + '；不可读取：' + blocked.length,
       '待办总数以OA界面为准；分类入口不计入单据行。',
       ...(result.length ? result : ['未读取到待办结果页；不能判断单据数量。']),
@@ -1552,7 +1653,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   }
   // Read metadata only: no page text, URLs, identifiers or pixels leave the device.
   function previewDiagnostics(root) {
-    const lines=['OA PDF预览诊断 v0.7.4（只读）'],seen=new Set();let blocked=0;
+    const lines=['OA PDF预览诊断 v0.7.5（只读）'],seen=new Set();let blocked=0;
     function visit(w,depth) {
       if(depth>12||seen.size>=60)return;
       let d;try {d=w.document;if(!d||!d.documentElement)throw Error();void d.location.href;}catch{blocked++;return;}
@@ -1690,7 +1791,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       channel.port1.onmessage=async e=>{if(settled)return;const m=e.data;if(m?.type==='ready'){setStage('通信已建立，传递首页和校验后的依赖',15000);try{const imageBytes=await image.arrayBuffer();channel.port1.postMessage({type:'run',api:assets[0],worker:assets[1],core:assets[2],model:assets[3],image:imageBytes});}catch(e){done(e);}}
         else if(m?.type==='progress')setStage(String(m.text).slice(0,100),/recognizing|开始识别/.test(String(m.text))?90000:45000);
         else if(m?.type==='error')done(Error('本地OCR：'+m.message));
-        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.4（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
+        else if(m?.type==='result'){if(typeof m.text!=='string'||m.text.length>100000)return done(Error('OCR返回内容异常'));const match=ocrNameMatch(m.text,payer);if(options.raw)return done(null,{ok:match,reason:'本条PDF预览首页本地OCR：字符 '+m.text.length+'；全称逐字匹配 '+(match?'匹配':'未确认')+'；平均置信度 '+Math.round(m.confidence||0)});done(null,'OA 首页OCR测试 v0.7.5（只读）\n识别字符数：'+m.text.length+'；引擎平均置信度：'+Math.round(m.confidence||0)+'\n付款方全称逐字匹配：'+(match?'匹配':'未确认')+'\n本次为手动首页识别测试，未唯一绑定单据及附件，不计入批量通过；未审批。\n图像和识别文本未上传，报告不包含合同正文。');}};
       window.addEventListener('message',ready);setStage('等待隔离页面启动',15000);document.body.append(frame);
     });
   }
@@ -1754,7 +1855,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.4 PDF测试';
+    check.textContent = 'OA 发票定位 v0.7.5 PDF测试';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
