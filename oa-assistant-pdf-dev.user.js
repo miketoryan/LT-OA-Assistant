@@ -1373,8 +1373,8 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const ensure=()=>{if(stopped())throw Error('用户已停止，未点击批准');
         const now=checker.snapshot();if(now.key!==snap.key||now.id!==item.rid||now.d!==snap.d)throw Error('批准前单据或材料发生变化');};
       ensure();
-      const list=docs(window).filter(({d})=>listPath.test(d.location.pathname));
-      if(list.length!==1||list[0].w===window||scan().filter(x=>x.rid===item.rid).length!==1)
+      const list=docs(window).filter(({w,d})=>listPath.test(d.location.pathname)&&w!==window&&visible(w.frameElement));
+      if(list.length!==1||scan().filter(x=>x.rid===item.rid).length!==1)
         throw Error('不能独立刷新并核对原待办，未点击批准');
       const originalListURL=list[0].d.location.href;
       const leaf=label=>e=>![...e.children].some(c=>visible(c)&&norm(pageText(c))===label);
