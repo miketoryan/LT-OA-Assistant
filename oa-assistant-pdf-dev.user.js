@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.16
-// @description  修复签字意见提示字误判；仅对现有核验规则通过的单据填写同意并批准
+// @version      0.7.17
+// @description  启动时固定接收日期清单；批准后以详情关闭信号继续下一条
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -1279,11 +1279,28 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const items=rows.map((row,i)=>{
         const ids=requestIds(row),rid=ids.length===1?ids[0]:'',title=clean(pageText(row)).slice(0,500);
         const dates=[...new Set(pageText(row).match(/\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?/g)||[])];
-        return {index:i+1,rid,title,time:dates.length===1?dates[0]:'',...resolveEntry(row,d.location.href,rid)};
+        const receivedAt=dates.length===1?dates[0].replace(/\s+/g,' '):'';
+        return {index:i+1,rid,title,time:receivedAt,receivedAt,...resolveEntry(row,d.location.href,rid)};
       });
       const counts=new LocalMap();for(const x of items)if(x.rid)counts.set(x.rid,(counts.get(x.rid)||0)+1);
       for(const x of items)if(counts.get(x.rid)>1){x.url='';x.mode='';x.reason='当前列表存在重复单据ID，未自动打开';}
       return items;
+    }
+    function prepare(items){
+      const dates=new Set(),ids=new Set();
+      return items.map(item=>{
+        if(!/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(item.receivedAt||''))
+          throw Error('第 '+item.index+' 条未唯一识别精确到秒的接收日期；未启动审批');
+        if(dates.has(item.receivedAt))throw Error('接收日期重复：'+item.receivedAt+'；未启动审批');
+        dates.add(item.receivedAt);
+        if(!item.rid||ids.has(item.rid))throw Error('第 '+item.index+' 条单据ID缺失或重复；未启动审批');
+        ids.add(item.rid);
+        if(!item.url)return Object.freeze({...item,nativeEntry:null});
+        const native=nativeDetailURL(item);
+        const url=validateURL(native||item.url,location.href,item.rid);
+        if(!url)throw Error('接收日期 '+item.receivedAt+' 的详情地址未通过身份校验；未启动审批');
+        return Object.freeze({...item,url,mode:native?'OA列表原生打开入口（保留实际完整参数）':item.mode,nativeEntry:null});
+      });
     }
     function identity(d) {
       const ids=new Set();
@@ -1373,10 +1390,6 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const ensure=()=>{if(stopped())throw Error('用户已停止，未点击批准');
         const now=checker.snapshot();if(now.key!==snap.key||now.id!==item.rid||now.d!==snap.d)throw Error('批准前单据或材料发生变化');};
       ensure();
-      const list=docs(window).filter(({w,d})=>listPath.test(d.location.pathname)&&w!==window&&visible(w.frameElement));
-      if(list.length!==1||scan().filter(x=>x.rid===item.rid).length!==1)
-        throw Error('不能独立刷新并核对原待办，未点击批准');
-      const originalListURL=list[0].d.location.href;
       const leaf=label=>e=>![...e.children].some(c=>visible(c)&&norm(pageText(c))===label);
       let toolbar=exactControl(root,'批示语','div,span,a,button').filter(leaf('批示语'));
       if(toolbar.length!==1){
@@ -1434,7 +1447,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const restores=[],closeSignals=[],dialogErrors=[];
       let clicked=false;
       try{
-        for(const {w} of [...approvalDocs(root),{w:window}]){
+        for(const w of new Set([root,snap.w,window])){
           for(const name of ['confirm','alert','close']){
             const old=w[name];const replacement=name==='confirm'?function(message){
               if(/批准|提交|流转/.test(String(message)))return true;
@@ -1450,23 +1463,10 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         const end=Date.now()+35000;
         while(Date.now()<end&&!closeSignals.length)await delay(350);
         if(dialogErrors.length||!closeSignals.length)throw Error('批准已点击，未确认OA自动关闭详情；停止整批，不重复点击');
-        if(list[0].w.location.href!==originalListURL)throw Error('原待办列表地址已变化，不能确认提交结果');
-        list[0].w.location.reload();
-        let absentSince=0;
-        for(let i=0;i<70;i++){
-          await delay(350);
-          try{
-            if(list[0].w.location.href!==originalListURL||list[0].w.document.readyState!=='complete')continue;
-            const rows=scan();
-            // An empty or changing page is never enough to prove submission.
-            if(rows.length&&rows.every(x=>x.rid&&x.rid!==item.rid)){
-              if(!absentSince)absentSince=Date.now();
-              if(Date.now()-absentSince>=1400)break;
-            }else absentSince=0;
-          }catch{absentSince=0;}
-        }
-        if(!absentSince||Date.now()-absentSince<1400)throw Error('批准已点击，刷新待办后未稳定确认原单据消失；停止整批，不重复点击');
-        return 'OA已请求关闭详情；刷新原待办后原单据ID稳定消失';
+        const detailFrame=root.frameElement;
+        if(detailFrame?.isConnected)detailFrame.remove();
+        if(detailFrame?.isConnected)throw Error('OA已请求关闭详情，但内嵌详情仍未关闭；停止整批');
+        return 'OA已请求关闭本条详情；按本次设置视为提交成功，继续清单下一条';
       }catch(e){if(clicked)e.submissionUncertain=true;throw e;}
       finally{for(const restore of restores.reverse())try{restore();}catch{}}
     }
@@ -1476,18 +1476,18 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const unsubmitted=results.filter(r=>r.status==='通过未提交').length;
       const uncertain=results.filter(r=>r.status==='提交状态待确认').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA '+(submit?'核验并批准':'批量核验')+' v0.7.16'+(submit?'':'（只读）'),'开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA '+(submit?'核验并批准':'批量核验')+' v0.7.17'+(submit?'':'（只读）'),'开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）；按接收日期固定本次清单',
         '发现：'+items.length+'；'+(submit?'已批准':'通过')+'：'+passed+'；待核实：'+manual+(submit?'；通过未提交：'+unsubmitted+'；提交待确认：'+uncertain:'')+'；未核验：'+missing,
         '本页扫描：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),submit?
-          '仅按手机 v0.7.14 的通过规则自动批准；通过后写入“同意”并点击“批准”；提交状态不明立即停止，不重复点击；不核验邮箱。':
+          '仅按手机 v0.7.14 的通过规则自动批准；通过后写入“同意”并点击“批准”；OA请求关闭详情即视为成功，继续本次清单下一条，不检查待办是否消失；不核验邮箱。':
           '不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
-        ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
+        ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | 接收日期：'+(r.receivedAt||r.time||'时间未确认'),r.title,r.detail]),
         ...items.slice(results.length).map(r=>'['+r.index+'/'+items.length+'] 未核验 | ID：'+(r.rid||'未知')+' | '+r.title)].join('\n');
     }
     function csv(items,results) {
       const quote=value=>{let v=String(value??'');if(/^[\s]*[=+@-]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"';};
-      const rows=[['序号','单据ID','创建时间','待办标题','核验状态','核验明细']];
-      for(const item of items){const r=results[item.index-1];rows.push([item.index,item.rid,item.time,item.title,r?.status||'未核验',r?.detail||item.reason||'批次中断']);}
+      const rows=[['序号','单据ID','接收日期','待办标题','核验状态','核验明细']];
+      for(const item of items){const r=results[item.index-1];rows.push([item.index,item.rid,item.receivedAt||item.time,item.title,r?.status||'未核验',r?.detail||item.reason||'批次中断']);}
       return '\ufeff'+rows.map(row=>row.map(quote).join(',')).join('\r\n');
     }
     function makeFrame(url,submit=false) {
@@ -1511,9 +1511,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         let frame=null,status='未核验',detail=item.reason||'未找到可验证的详情链接',auditPassed=false;
         try {
           if(item.url) {
-            if(submit&&scan().filter(x=>x.rid===item.rid).length!==1)
-              throw Error('原单据已不在当前待办结果页，未自动打开或批准');
-            const native=nativeDetailURL(item);
+            const native=submit?null:nativeDetailURL(item);
             if(native)item.mode='OA列表原生打开入口（保留实际完整参数）';
             const url=validateURL(native||item.url,location.href,item.rid);
             if(!url)throw Error('详情链接未通过同站点及单据ID验证');
@@ -1553,7 +1551,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(!complete&&!reason)reason=stopped()?'用户停止':'批次中断';
       return {text:report(items,results,started,complete,reason,submit),csv:csv(items,results)};
     }
-    return {scan,run,ready,validateURL,titleURLs,resolveEntry,report,csv};
+    return {scan,prepare,run,ready,validateURL,titleURLs,resolveEntry,report,csv};
   })();
 
   function inspect() {
@@ -1874,8 +1872,8 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const batch = document.createElement('button'), submitBatch=document.createElement('button'),stop = document.createElement('button');
     batch.textContent = '批量核验待办';submitBatch.textContent='核验并批准';stop.textContent = '停止'; stop.disabled = true;
     const limitLabel=document.createElement('label'),limitInput=document.createElement('input');
-    limitLabel.textContent='本次最多批准：';limitInput.type='number';limitInput.min='1';limitInput.step='1';limitInput.value='1';
-    limitInput.setAttribute('aria-label','本次最多批准');limitInput.style.cssText='width:66px;font:16px system-ui;padding:5px';limitLabel.append(limitInput);
+    limitLabel.textContent='本次最多批准（留空为本页全部）：';limitInput.type='number';limitInput.min='1';limitInput.step='1';limitInput.value='';limitInput.placeholder='全部';
+    limitInput.setAttribute('aria-label','本次最多批准');limitInput.style.cssText='width:82px;font:16px system-ui;padding:5px';limitLabel.append(limitInput);
     let stopRequested=false,lastCSV='';
     const exportCSV=document.createElement('button');exportCSV.textContent='导出CSV';exportCSV.disabled=true;
     audit.textContent = '核验附件';
@@ -1888,7 +1886,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.16';
+    check.textContent = 'OA 发票定位 v0.7.17';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
@@ -1943,12 +1941,13 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       output.style.display='block';toggle.textContent='收起结果';
       try {items=Batch.scan();}catch(e){output.value=e.message;status.textContent='未启动批量核验。';return;}
       if(!items.length){output.value='当前已加载待办结果页未识别到费用类发票；未翻页，不能确认全部待办为空。';return;}
+      if(submit)try{items=Batch.prepare(items);}catch(e){output.value=e.message;status.textContent='接收日期清单未建立，未启动审批。';return;}
       stopRequested=false;stop.disabled=false;
       for(const b of [check,audit,batch,submitBatch,copy])b.disabled=true;
       status.textContent=submit?'正在逐条核验并批准；仅处理核验通过的单据…':'页面内嵌批量核验中（不提交审批）…';
       let maxApprovals=Infinity;
       if(submit){
-        maxApprovals=Number(limitInput.value);
+        maxApprovals=limitInput.value.trim()===''?items.length:Number(limitInput.value);
         if(!Number.isSafeInteger(maxApprovals)||maxApprovals<1||maxApprovals>items.length){
           output.value='本次最多批准数量应为 1 到 '+items.length+' 的整数；未启动审批。';
           stop.disabled=true;for(const b of [check,audit,batch,submitBatch,copy])b.disabled=false;return;
