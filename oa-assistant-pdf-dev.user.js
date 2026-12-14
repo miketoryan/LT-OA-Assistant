@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.10
+// @version      0.7.11
 // @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -1039,7 +1039,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.10（只读）'];
+    const lines=['OA 附件核验 v0.7.11（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1122,13 +1122,19 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }
       walk(root,0);return result;
     }
-    function validateURL(raw,base,rid) {
-      if(!raw||!rid)return null;
-      let u;try{u=new URL(raw.replace(/&amp;/g,'&'),base);}catch{return null;}
-      if(u.origin!==location.origin||u.username||u.password||!detailPath.test(u.pathname)||u.hash)return null;
+    function validateURL(raw,base,rid,reasons=null) {
+      const reject=reason=>{if(reasons)reasons.push(reason);return null;};
+      if(typeof raw!=='string'||!raw||!rid)return reject('地址为空或类型不支持');
+      let u;try{u=new URL(raw.replace(/&amp;/g,'&'),base);}catch{return reject('地址格式无法解析');}
+      if(u.origin!==location.origin)return reject('来源与当前OA不同');
+      if(u.username||u.password)return reject('地址含认证信息');
+      if(!detailPath.test(u.pathname))return reject('非预期详情路径：'+u.pathname.replace(/\d+/g,'#').slice(0,120));
+      if(u.hash)return reject('地址包含页内路由');
       const ids=[...u.searchParams].filter(([k])=>/^(request[_-]?id|req[_-]?id)$/i.test(k));
-      if(ids.length!==1||!/^\d{1,18}$/.test(ids[0][1])||ids[0][1].replace(/^0+(?=\d)/,'')!==rid)return null;
-      if([...u.searchParams].some(([k,v])=>/^isSubmitDirect$/i.test(k)?v!=='':/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k)))return null;
+      if(ids.length!==1)return reject('单据ID参数数量为'+ids.length);
+      if(!/^\d{1,18}$/.test(ids[0][1])||ids[0][1].replace(/^0+(?=\d)/,'')!==rid)return reject('地址单据ID与本条待办不一致');
+      const blocked=[...u.searchParams].filter(([k,v])=>/^isSubmitDirect$/i.test(k)?v!=='':/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k));
+      if(blocked.length)return reject('不允许的动作参数：'+blocked.map(([k])=>k.replace(/[^a-zA-Z0-9_-]/g,'').slice(0,60)).join('、'));
       return u.href;
     }
     const lexer=createDownloadResolver({fileURL:()=>null});
@@ -1190,14 +1196,24 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const fn=Object.getOwnPropertyDescriptor(owner,'openFullWindowHaveBarForWFList')?.value;
       if(typeof fn!=='function')return null;
       const captured=new Set(),restores=[],windows=new Set(docs(window).map(x=>x.w));
-      windows.add(owner);let rejected=false;
+      windows.add(owner);const rejected=[];let blankCount=0;
       try {
         for(const w of windows){
           const old=w.open;
           const intercept=function(url){
-            const safe=typeof url==='string'?validateURL(url,w.location.href,item.rid):null;
-            if(safe)captured.add(safe);else rejected=true;
-            return null;
+            let current='about:blank';
+            const receive=value=>{
+              if(value===undefined||value===null||value===''||value==='about:blank'){blankCount++;return;}
+              const safe=validateURL(value,w.location.href,item.rid,rejected);
+              if(safe){captured.add(safe);current=safe;}
+            };
+            const target={closed:false,focus(){},blur(){},close(){this.closed=true;},moveTo(){},resizeTo(){}};
+            const loc={get href(){return current;},set href(value){receive(value);},assign:receive,replace:receive,toString:()=>current};
+            Object.defineProperty(target,'location',{get:()=>loc,set:receive});
+            // An inert handle captures open('', name) followed by location=URL.
+            // It never creates a real window or navigates before validation.
+            receive(url);
+            return target;
           };
           w.open=intercept;
           if(w.open!==intercept)throw Error('浏览器不允许接收OA原始打开地址');
@@ -1205,7 +1221,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         }
         try{fn.apply(owner,call.args);}catch{}
       }finally{for(const restore of restores.reverse())restore();}
-      if(rejected)throw Error('OA打开地址未通过同站点、单据ID及只读校验');
+      if(rejected.length)throw Error('OA详情地址被拦截：'+[...new Set(rejected)].join('；')+'（空窗口步骤 '+blankCount+' 次；有效地址 '+captured.size+' 个）');
       if(captured.size>1)throw Error('OA返回多个不同详情地址，不能自动选择');
       return captured.size===1?[...captured][0]:null;
     }
@@ -1275,7 +1291,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.10（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.11（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1668,7 +1684,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.10';
+    check.textContent = 'OA 发票定位 v0.7.11';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
