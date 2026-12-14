@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.14
-// @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
+// @version      0.7.15
+// @description  保留只读核验；单独启动核验并批准时，仅对现有规则通过的单据填写同意并批准
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -1329,13 +1329,149 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       }
       throw Error(stopped()?'用户停止':last+'（等待超时）');
     }
-    function report(items,results,started,complete,reason='') {
-      const passed=results.filter(r=>r.status==='通过').length;
+    function approvalDocs(root){
+      const found=[],seen=new Set();
+      function walk(w,depth){
+        if(depth>12||seen.size>=60)return;
+        let d;try{d=w.document;if(!d?.documentElement||seen.has(d))return;
+          if(d.location.origin!==location.origin&&d.location.href!=='about:blank')return;}catch{return;}
+        seen.add(d);found.push({w,d});
+        for(let i=0;i<w.frames.length;i++)walk(w.frames[i],depth+1);
+      }
+      walk(root,0);return found;
+    }
+    function visible(e){
+      try{
+        if(!e.getClientRects().length)return false;
+        let w=e.ownerDocument.defaultView;
+        if(w.getComputedStyle(e).visibility==='hidden'||w.getComputedStyle(e).display==='none')return false;
+        while(w!==window){
+          const f=w.frameElement;
+          if(!f||!f.getClientRects().length||w.parent.getComputedStyle(f).visibility==='hidden')return false;
+          w=w.parent;
+        }
+        return true;
+      }catch{return false;}
+    }
+    function pageBox(e){
+      try{
+        const r=e.getBoundingClientRect();let x=r.left,y=r.top,w=e.ownerDocument.defaultView;
+        while(w!==window){const f=w.frameElement,fr=f.getBoundingClientRect();x+=fr.left;y+=fr.top;w=w.parent;}
+        return {left:x,top:y,right:x+r.width,bottom:y+r.height};
+      }catch{return null;}
+    }
+    function exactControl(root,label,selector){
+      const candidates=[];
+      for(const {d} of approvalDocs(root))for(const e of d.querySelectorAll(selector)){
+        if(!visible(e))continue;
+        const value=norm(e.tagName==='INPUT'?e.value:pageText(e));
+        if(value===label&&!candidates.includes(e))candidates.push(e);
+      }
+      return candidates;
+    }
+    async function approve(root,checker,snap,item,stopped){
+      const ensure=()=>{if(stopped())throw Error('用户已停止，未点击批准');
+        const now=checker.snapshot();if(now.key!==snap.key||now.id!==item.rid||now.d!==snap.d)throw Error('批准前单据或材料发生变化');};
+      ensure();
+      const list=docs(window).filter(({d})=>listPath.test(d.location.pathname));
+      if(list.length!==1||list[0].w===window||scan().filter(x=>x.rid===item.rid).length!==1)
+        throw Error('不能独立刷新并核对原待办，未点击批准');
+      const originalListURL=list[0].d.location.href;
+      const leaf=label=>e=>![...e.children].some(c=>visible(c)&&norm(pageText(c))===label);
+      let toolbar=exactControl(root,'批示语','div,span,a,button').filter(leaf('批示语'));
+      if(toolbar.length!==1){
+        const signature=exactControl(root,'签字意见','div,span,a,button,td,label').filter(leaf('签字意见'));
+        if(signature.length!==1)throw Error('签字意见入口不唯一，未点击批准');
+        signature[0].click();
+      }
+      let editor=null;
+      for(let i=0;i<25;i++){
+        toolbar=exactControl(root,'批示语','span,div,a,button').filter(leaf('批示语'));
+        const marker=toolbar.length===1?pageBox(toolbar[0]):null;
+        const editors=[];
+        for(const {d} of approvalDocs(root)){
+          for(const e of d.querySelectorAll('textarea,[contenteditable="true"]')){
+            const b=pageBox(e);
+            if(marker&&b&&visible(e)&&!e.disabled&&!e.readOnly&&b.top>=marker.top-8&&b.top<marker.bottom+360&&b.right>marker.left&&b.left<marker.right+600)
+              editors.push(e);
+          }
+          if(d.designMode?.toLowerCase()==='on'&&visible(d.body)&&!editors.includes(d.body)){
+            const b=pageBox(d.defaultView.frameElement||d.body);
+            if(marker&&b&&b.top>=marker.top-8&&b.top<marker.bottom+360&&b.right>marker.left&&b.left<marker.right+600)
+              editors.push(d.body);
+          }
+        }
+        if(toolbar.length===1&&editors.length===1){editor=editors[0];break;}
+        await delay(400);
+      }
+      if(!editor)throw Error('签字意见编辑器未唯一确认，未点击批准');
+      const value=()=>norm(editor.tagName==='TEXTAREA'?editor.value:(editor.innerText||editor.textContent));
+      if(value()&&value()!=='同意')throw Error('签字意见已有其他内容，未覆盖、未点击批准');
+      if(value()!=='同意'){
+        editor.focus();
+        if(editor.tagName==='TEXTAREA'){
+          editor.value='同意';editor.dispatchEvent(new Event('input',{bubbles:true}));editor.dispatchEvent(new Event('change',{bubbles:true}));
+        }else{
+          const d=editor.ownerDocument,selection=d.getSelection(),range=d.createRange();
+          range.selectNodeContents(editor);selection.removeAllRanges();selection.addRange(range);
+          if(!d.execCommand('insertText',false,'同意'))throw Error('意见编辑器拒绝输入，未点击批准');
+        }
+      }
+      if(value()!=='同意')throw Error('签字意见未正确写入，未点击批准');
+      editor.blur();await delay(250);
+      if(value()!=='同意')throw Error('签字意见失焦后改变，未点击批准');
+      ensure();
+      const buttons=exactControl(root,'批准','button,a,span,div,input[type="button"],input[type="submit"],[role="button"]')
+        .filter(leaf('批准')).filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true');
+      if(buttons.length!==1)throw Error('批准按钮未唯一定位，未点击批准');
+      const restores=[],closeSignals=[],dialogErrors=[];
+      let clicked=false;
+      try{
+        for(const {w} of [...approvalDocs(root),{w:window}]){
+          for(const name of ['confirm','alert','close']){
+            const old=w[name];const replacement=name==='confirm'?function(message){
+              if(/批准|提交|流转/.test(String(message)))return true;
+              dialogErrors.push('未识别的确认对话框');return false;
+            }:name==='alert'?function(message){
+              if(!/操作成功|提交成功|已提交|提交完成|办理成功/.test(String(message)))dialogErrors.push('审批返回未确认提示');
+            }:function(){closeSignals.push(true);};
+            try{w[name]=replacement;if(w[name]===replacement)restores.push(()=>{if(w[name]===replacement)w[name]=old;});}catch{}
+          }
+        }
+        ensure();clicked=true;
+        try{buttons[0].click();}catch{}
+        const end=Date.now()+35000;
+        while(Date.now()<end&&!closeSignals.length)await delay(350);
+        if(dialogErrors.length||!closeSignals.length)throw Error('批准已点击，未确认OA自动关闭详情；停止整批，不重复点击');
+        if(list[0].w.location.href!==originalListURL)throw Error('原待办列表地址已变化，不能确认提交结果');
+        list[0].w.location.reload();
+        let absentSince=0;
+        for(let i=0;i<70;i++){
+          await delay(350);
+          try{
+            if(list[0].w.location.href!==originalListURL||list[0].w.document.readyState!=='complete')continue;
+            const rows=scan();
+            // An empty or changing page is never enough to prove submission.
+            if(rows.length&&rows.every(x=>x.rid&&x.rid!==item.rid)){
+              if(!absentSince)absentSince=Date.now();
+              if(Date.now()-absentSince>=1400)break;
+            }else absentSince=0;
+          }catch{absentSince=0;}
+        }
+        if(!absentSince||Date.now()-absentSince<1400)throw Error('批准已点击，刷新待办后未稳定确认原单据消失；停止整批，不重复点击');
+        return 'OA已请求关闭详情；刷新原待办后原单据ID稳定消失';
+      }catch(e){if(clicked)e.submissionUncertain=true;throw e;}
+      finally{for(const restore of restores.reverse())try{restore();}catch{}}
+    }
+    function report(items,results,started,complete,reason='',submit=false) {
+      const passed=results.filter(r=>r.status=== (submit?'已批准':'通过')).length;
       const manual=results.filter(r=>r.status==='待核实').length;
-      const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.14（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
-        '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
-        '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
+      const missing=items.length-results.length+results.filter(r=>r.status==='未核验'||r.status==='提交状态待确认').length;
+      return ['OA '+(submit?'核验并批准':'批量核验')+' v0.7.15'+(submit?'':'（只读）'),'开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+        '发现：'+items.length+'；'+(submit?'已批准':'通过')+'：'+passed+'；待核实：'+manual+'；未核验或提交待确认：'+missing,
+        '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),submit?
+          '仅按手机 v0.7.14 的通过规则自动批准；通过后写入“同意”并点击“批准”；提交状态不明立即停止，不重复点击；不核验邮箱。':
+          '不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
         ...items.slice(results.length).map(r=>'['+r.index+'/'+items.length+'] 未核验 | ID：'+(r.rid||'未知')+' | '+r.title)].join('\n');
     }
@@ -1345,54 +1481,68 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       for(const item of items){const r=results[item.index-1];rows.push([item.index,item.rid,item.time,item.title,r?.status||'未核验',r?.detail||item.reason||'批次中断']);}
       return '\ufeff'+rows.map(row=>row.map(quote).join(',')).join('\r\n');
     }
-    function makeFrame(url) {
+    function makeFrame(url,submit=false) {
       const frame=document.createElement('iframe');
       frame.name='oa_pdf_dev_batch_frame_'+Date.now();
-      frame.title='OA 当前正在核验的发票详情';
-      // Do not allow form submission, popups, downloads or top-level navigation.
+      frame.title='OA 当前正在'+(submit?'核验并批准':'核验')+'的发票详情';
+      // Form submission is enabled only in the explicit approval mode.
       // Honor server framing restrictions; never remove or work around them.
-      frame.setAttribute('sandbox','allow-scripts allow-same-origin');
-      frame.setAttribute('aria-label','OA 正在核验的详情（仅查看）');
+      frame.setAttribute('sandbox','allow-scripts allow-same-origin'+(submit?' allow-forms':''));
+      frame.setAttribute('aria-label','OA 正在'+(submit?'核验并批准':'核验（仅查看）')+'的详情');
       frame.style.cssText='position:fixed;left:8px;top:8px;width:70vw;height:76vh;max-width:920px;z-index:2147483646;background:white;border:2px solid #4870a0;pointer-events:none';
       frame.src=url;
       document.body.append(frame);
       return frame;
     }
-    async function run(items,stopped,progress,openFrame=makeFrame) {
-      const started=new Date().toLocaleString(),results=[];let reason='';
-      progress(report(items,results,started,false));
+    async function run(items,stopped,progress,submit=false,openFrame=makeFrame,maxApprovals=Infinity) {
+      const started=new Date().toLocaleString(),results=[];let reason='',approved=0;
+      progress(report(items,results,started,false,'',submit));
       for(const item of items) {
         if(stopped()){reason='用户停止';break;}
-        let frame=null,status='未核验',detail=item.reason||'未找到可验证的详情链接';
+        let frame=null,status='未核验',detail=item.reason||'未找到可验证的详情链接',auditPassed=false;
         try {
           if(item.url) {
+            if(submit&&scan().filter(x=>x.rid===item.rid).length!==1)
+              throw Error('原单据已不在当前待办结果页，未自动打开或批准');
             const native=nativeDetailURL(item);
             if(native)item.mode='OA列表原生打开入口（保留实际完整参数）';
             const url=validateURL(native||item.url,location.href,item.rid);
             if(!url)throw Error('详情链接未通过同站点及单据ID验证');
-            progress(report(items,results,started,false)+'\n\n正在页面内加载第 '+item.index+'/'+items.length+' 条发票详情…');
-            frame=openFrame(url);
+            progress(report(items,results,started,false,'',submit)+'\n\n正在页面内加载第 '+item.index+'/'+items.length+' 条发票详情…');
+            frame=openFrame(url,submit);
             const root=frame.contentWindow;
             if(!root)throw Error('当前浏览器不提供内嵌页对象');
             const {checker,snap}=await ready(root,item,stopped);
-            const result=await checker.audit(t=>progress(report(items,results,started,false)+'\n\n正在检查 '+item.index+'/'+items.length+'\n'+t));
+            const result=await checker.audit(t=>progress(report(items,results,started,false,'',submit)+'\n\n正在检查 '+item.index+'/'+items.length+'\n'+t));
             if(stopped())throw Error('用户停止，当前核验不计入通过');
             if(checker.snapshot().key!==snap.key)throw Error('单据身份或材料发生变化');
             status=result.ok?'通过':'待核实';
             detail='详情已打开；单据ID已确认；已执行附件核验。\n'+result.report;
+            auditPassed=result.ok;
+            if(result.ok&&submit){
+              progress(report(items,results,started,false,'',submit)+'\n\n第 '+item.index+'/'+items.length+' 条核验通过，正在填写“同意”并批准…');
+              const proof=await approve(root,checker,snap,item,stopped);
+              status='已批准';detail=detail.replace(/审批状态：未填写意见、未提交审批。?/g,'审批状态：已填写“同意”并批准。')+'\n审批结果：'+proof;
+            }
           }
         }catch(e){
-          status=e.formAuditStarted&&!stopped()?'待核实':'未核验';
-          detail=(status==='待核实'?'详情已打开；单据ID已确认；已启动表单核验，但必需字段读取失败，附件核验未完成。\n':'')+
+          if(e.submissionUncertain){status='提交状态待确认';reason='本条可能已提交，请人工确认后再运行';}
+          else if(submit&&auditPassed)status='通过未提交';
+          else status=e.formAuditStarted&&!stopped()?'待核实':'未核验';
+          if(submit&&auditPassed)detail=detail.replace(/审批状态：未填写意见、未提交审批。?/g,
+            e.submissionUncertain?'审批状态：已点击批准，最终状态待人工确认。':'审批状态：未点击批准；签字意见可能已输入。');
+          detail=(auditPassed?detail+'\n':'')+(status==='待核实'?'详情已打开；单据ID已确认；已启动表单核验，但必需字段读取失败，附件核验未完成。\n':'')+
             (e.name==='SecurityError'?'浏览器拒绝读取详情内嵌页；':'')+(e.message||e.name||'未知异常');
         }
         finally{if(frame)try{frame.remove();}catch{}}
         if(item.mode)detail='打开方式：页面内嵌；'+item.mode+'\n'+detail;
-        results.push({...item,status,detail});progress(report(items,results,started,false));
+        results.push({...item,status,detail});progress(report(items,results,started,false,'',submit));
+        if(status==='已批准'&&++approved>=maxApprovals){reason='已达到本次批准上限 '+maxApprovals+' 条';break;}
+        if(reason)break;
       }
       const complete=results.length===items.length&&!stopped();
       if(!complete&&!reason)reason=stopped()?'用户停止':'批次中断';
-      return {text:report(items,results,started,complete,reason),csv:csv(items,results)};
+      return {text:report(items,results,started,complete,reason,submit),csv:csv(items,results)};
     }
     return {scan,run,ready,validateURL,titleURLs,resolveEntry,report,csv};
   })();
@@ -1712,8 +1862,11 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     const ocr=document.createElement('button');ocr.textContent='首页OCR测试';
     const payerLabel=document.createElement('label');payerLabel.textContent='OCR测试付款方全称：';
     const payerInput=document.createElement('input');payerInput.type='text';payerInput.placeholder='请按OA详情填写完整公司名称';payerInput.setAttribute('aria-label','OCR测试付款方全称');payerInput.style.cssText='box-sizing:border-box;width:100%;font:16px system-ui;padding:8px;margin:4px 0';payerLabel.append(payerInput);
-    const batch = document.createElement('button'), stop = document.createElement('button');
-    batch.textContent = '批量核验待办'; stop.textContent = '停止'; stop.disabled = true;
+    const batch = document.createElement('button'), submitBatch=document.createElement('button'),stop = document.createElement('button');
+    batch.textContent = '批量核验待办';submitBatch.textContent='核验并批准';stop.textContent = '停止'; stop.disabled = true;
+    const limitLabel=document.createElement('label'),limitInput=document.createElement('input');
+    limitLabel.textContent='本次最多批准：';limitInput.type='number';limitInput.min='1';limitInput.step='1';limitInput.value='1';
+    limitInput.setAttribute('aria-label','本次最多批准');limitInput.style.cssText='width:66px;font:16px system-ui;padding:5px';limitLabel.append(limitInput);
     let stopRequested=false,lastCSV='';
     const exportCSV=document.createElement('button');exportCSV.textContent='导出CSV';exportCSV.disabled=true;
     audit.textContent = '核验附件';
@@ -1722,11 +1875,11 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     status.setAttribute('aria-live', 'polite');
     status.style.cssText = 'font:14px system-ui;margin-top:6px';
     copy.textContent = '复制结果';
-    for (const button of [check, audit, batch, stop, copy, toggle, exportCSV, preview, ocr]) {
+    for (const button of [check, audit, batch, submitBatch, stop, copy, toggle, exportCSV, preview, ocr]) {
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.14';
+    check.textContent = 'OA 发票定位 v0.7.15';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
@@ -1760,7 +1913,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       void copyReport(output, status);
     });
     audit.addEventListener('click', async () => {
-      for (const b of [check,audit,batch,copy]) b.disabled = true;
+      for (const b of [check,audit,batch,submitBatch,copy]) b.disabled = true;
       output.style.display = 'block'; toggle.textContent = '收起结果';
       status.textContent = '正在核验附件（不提交审批）…';
       try {
@@ -1771,27 +1924,37 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         output.value = '附件核验异常：' + e.name + '；未提交审批。';
         status.textContent = '核验中止，请复制结果。';
       } finally {
-        for (const b of [check,audit,batch,copy]) b.disabled = false;
+        for (const b of [check,audit,batch,submitBatch,copy]) b.disabled = false;
       }
     });
     exportCSV.addEventListener('click',()=>{if(!lastCSV)return;const url=URL.createObjectURL(new Blob([lastCSV],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='OA核验报告_'+new Date().toISOString().replace(/[:.]/g,'-')+'.csv';a.style.display='none';panel.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);});
     stop.addEventListener('click',()=>{stopRequested=true;status.textContent='正在停止；保留已完成结果。';});
-    batch.addEventListener('click',async()=>{
+    async function startBatch(submit){
       let items;lastCSV='';exportCSV.disabled=true;
       output.style.display='block';toggle.textContent='收起结果';
       try {items=Batch.scan();}catch(e){output.value=e.message;status.textContent='未启动批量核验。';return;}
       if(!items.length){output.value='当前已加载待办结果页未识别到费用类发票；未翻页，不能确认全部待办为空。';return;}
       stopRequested=false;stop.disabled=false;
-      for(const b of [check,audit,batch,copy])b.disabled=true;
-      status.textContent='页面内嵌批量核验中（不提交审批）…';
+      for(const b of [check,audit,batch,submitBatch,copy])b.disabled=true;
+      status.textContent=submit?'正在逐条核验并批准；仅处理核验通过的单据…':'页面内嵌批量核验中（不提交审批）…';
+      let maxApprovals=Infinity;
+      if(submit){
+        maxApprovals=Number(limitInput.value);
+        if(!Number.isSafeInteger(maxApprovals)||maxApprovals<1||maxApprovals>items.length){
+          output.value='本次最多批准数量应为 1 到 '+items.length+' 的整数；未启动审批。';
+          stop.disabled=true;for(const b of [check,audit,batch,submitBatch,copy])b.disabled=false;return;
+        }
+      }
       try {
-        const result=await Batch.run(items,()=>stopRequested,t=>{output.value=t;});
+        const result=await Batch.run(items,()=>stopRequested,t=>{output.value=t;},submit,undefined,maxApprovals);
         output.value=result.text;lastCSV=result.csv;exportCSV.disabled=false;
-        status.textContent='批量任务结束，请复制报告，查看未核验及待核实项。';
+        status.textContent='批量任务结束，请复制报告，查看批准及待核实项。';
       }catch(e){output.value+='\n批量核验中止：'+e.message;status.textContent='核验中止，请复制结果。';}
-      finally{stop.disabled=true;for(const b of [check,audit,batch,copy])b.disabled=false;}
-    });
-    panel.append(batch, stop, audit, check, preview, ocr, copy, exportCSV, toggle, payerLabel, status, output);
+      finally{stop.disabled=true;for(const b of [check,audit,batch,submitBatch,copy])b.disabled=false;}
+    }
+    batch.addEventListener('click',()=>{void startBatch(false);});
+    submitBatch.addEventListener('click',()=>{void startBatch(true);});
+    panel.append(batch,limitLabel,submitBatch, stop, audit, check, preview, ocr, copy, exportCSV, toggle, payerLabel, status, output);
     document.body.append(panel);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once:true});
