@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.13
+// @version      0.7.14
 // @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -551,7 +551,7 @@ function createAttachmentAudit(env) {
   }
   const fieldSelector='td,th,label,span,div,p';
   const payerAliases=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人'];
-  function fieldCells(d,aliases) {
+  function fieldCells(d,aliases,allowPartial=true) {
     const all=[...d.querySelectorAll(fieldSelector)].filter(e=>!e.closest('#oa-mobile-readonly-probe-pdf-dev'));
     const nodes=all.filter(e=>!hiddenField(e));
     const exact=e=>aliases.includes(labelText(e));
@@ -562,7 +562,7 @@ function createAttachmentAudit(env) {
         .map(e=>e.closest('td,th')||e))];
     }
     const strict=find(exact);
-    const cells=strict.length?strict:find(partial);
+    const cells=strict.length?strict:(allowPartial?find(partial):[]);
     const values=[...new Set(cells.map(cell=>controls(cell).length?cell:cell.nextElementSibling)
       .filter(e=>e&&!hiddenField(e)))];
     const hiddenCount=all.filter(e=>hiddenField(e)&&exact(e)).length;
@@ -572,6 +572,17 @@ function createAttachmentAudit(env) {
     const f=fieldCells(d,aliases);
     if(f.count!==1||f.values.length!==1)throw Error('字段「'+aliases[0]+'」未唯一定位（'+f.mode+' '+f.count+' 个；可见内容区 '+f.values.length+' 个）');
     return f.values[0];
+  }
+  function attachmentCell(d) {
+    const aliases=['账单附件及合同','账单附件和合同','账单附件'];
+    const exact=fieldCells(d,aliases,false);
+    if(exact.count){
+      if(exact.count!==1||exact.values.length!==1)throw Error('账单附件区域不唯一（精确标题 '+exact.count+' 个；可见内容区 '+exact.values.length+' 个）');
+      return exact.values[0];
+    }
+    // Preserve the old long-label compatibility, without loosely matching
+    // short labels such as historical attachment sections.
+    return labelCell(d,aliases.slice(0,2));
   }
   function payerField(d) {
     const aliases=payerAliases;
@@ -596,7 +607,7 @@ function createAttachmentAudit(env) {
     const labels=[];
     // Only output short field labels matching a fixed vocabulary; never dump
     // arbitrary form contents, email addresses, IDs, or hidden control values.
-    const hints=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人','客户名称','单位名称','开票单位','发票抬头','开具发票金额','开票金额','发票金额','账单附件及合同','账单附件和合同'];
+    const hints=['付款方名称','付款单位名称','购买方名称','付款方','付款单位','购买方','购方名称','购方','付款人名称','付款人','客户名称','单位名称','开票单位','发票抬头','开具发票金额','开票金额','发票金额','账单附件及合同','账单附件和合同','账单附件'];
     for(const word of hints) {
       const exact=fields.filter(e=>labelText(e)===word);
       if(exact.length)labels.push(word+'（可见'+exact.filter(e=>!hiddenField(e)).length+'／隐藏'+exact.filter(hiddenField).length+'）');
@@ -679,7 +690,7 @@ function createAttachmentAudit(env) {
     if(raw.some(s=>!s.trim()))throw Error('开票金额存在空值');
     const parsed=raw.map(AuditCore.money);
     if(parsed.some(v=>v===null)||new Set(parsed.map(String)).size!==1||parsed[0]<=0n)throw Error('开票金额无法唯一确认或不是正数');
-    const amount=parsed[0],cell=labelCell(d,['账单附件及合同','账单附件和合同']),files=inventory(cell);
+    const amount=parsed[0],cell=attachmentCell(d),files=inventory(cell);
     const pdfs=files.filter(f=>/\.pdf$/i.test(f.name)),excels=files.filter(f=>/\.(xlsx?|xlsm)$/i.test(f.name));
     if(!pdfs.length)throw Error('附件区未识别到PDF合同');
     if(excels.length!==1)throw Error('附件区需要唯一的Excel明细（当前'+excels.length+'个）');
@@ -973,7 +984,7 @@ function createAttachmentAudit(env) {
     throw Error('PDF下载未完成');
   }
   async function inspectBoundPdfPreview(snap,checkIdentity,onProgress){
-    const cell=labelCell(snap.d,['账单附件及合同','账单附件和合同']);
+    const cell=attachmentCell(snap.d);
     const pdfFiles=inventory(cell).filter(f=>/\.pdf$/i.test(f.name));
     if(pdfFiles.length!==1)throw Error('需要唯一PDF附件才能绑定预览');
     const file=pdfFiles[0],anchors=[...new Set(file.nodes.map(n=>n.closest('a')).filter(a=>a&&cell.contains(a)))];
@@ -1069,7 +1080,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.13（只读）'];
+    const lines=['OA 附件核验 v0.7.14（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1322,7 +1333,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.13（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.14（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1715,7 +1726,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.13';
+    check.textContent = 'OA 发票定位 v0.7.14';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
