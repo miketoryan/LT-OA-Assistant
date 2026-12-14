@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.9
+// @version      0.7.10
 // @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -1039,7 +1039,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.9（只读）'];
+    const lines=['OA 附件核验 v0.7.10（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1128,7 +1128,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       if(u.origin!==location.origin||u.username||u.password||!detailPath.test(u.pathname)||u.hash)return null;
       const ids=[...u.searchParams].filter(([k])=>/^(request[_-]?id|req[_-]?id)$/i.test(k));
       if(ids.length!==1||!/^\d{1,18}$/.test(ids[0][1])||ids[0][1].replace(/^0+(?=\d)/,'')!==rid)return null;
-      if([...u.searchParams.keys()].some(k=>/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k)))return null;
+      if([...u.searchParams].some(([k,v])=>/^isSubmitDirect$/i.test(k)?v!=='':/approve|reject|delete|remove|submit|save|execute|sql|^cmd$|^action$|^operation$|^method$|^op$/i.test(k)))return null;
       return u.href;
     }
     const lexer=createDownloadResolver({fileURL:()=>null});
@@ -1163,9 +1163,51 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         const u=new URL('/workflow/request/ManageRequestNoForm.jsp',base);
         u.searchParams.set('requestid',rid);
         const url=validateURL(u.href,base,rid);
-        if(url)return {url,mode:'已知详情路径＋待办ID（需进入后确认）',reason:''};
+        const entries=[];
+        for(const node of nodes)for(const attr of ['onclick','href']){
+          const raw=node.getAttribute(attr)||'';
+          if(/\bopenFullWindowHaveBarForWFList\s*\(/.test(raw))entries.push({node,attr,raw,row});
+        }
+        if(url)return {url,mode:'已知详情路径＋待办ID（需进入后确认）',reason:'',nativeEntry:entries.length===1?entries[0]:null};
       }
       return {url:'',mode:'',reason:'未识别到可验证的详情链接或已知OA标题打开函数（候选节点'+nodes.length+'个）'};
+    }
+    function nativeDetailURL(item) {
+      const entry=item.nativeEntry;
+      if(!entry)return null;
+      const {node,attr,raw,row}=entry;
+      if(!row.isConnected||!row.contains(node)||node.getAttribute(attr)!==raw||requestIds(row).join(',')!==item.rid)
+        throw Error('列表中的单据或打开入口已变化');
+      // Reuse the literal argument reader; execute only OA's named detail opener,
+      // never evaluate inline handlers or interpret the opener's dynamic body.
+      let call,owner=node.ownerDocument.defaultView;
+      try {
+        const calls=lexer.calls(raw.replace(/\bopenFullWindowHaveBarForWFList(?=\s*\()/g,'downloads'));
+        if(calls.length!==1)return null;
+        call=calls[0];
+        for(const part of call.receiver){if(part==='parent')owner=owner.parent;else if(part==='top')owner=owner.top;}
+      }catch{return null;}
+      const fn=Object.getOwnPropertyDescriptor(owner,'openFullWindowHaveBarForWFList')?.value;
+      if(typeof fn!=='function')return null;
+      const captured=new Set(),restores=[],windows=new Set(docs(window).map(x=>x.w));
+      windows.add(owner);let rejected=false;
+      try {
+        for(const w of windows){
+          const old=w.open;
+          const intercept=function(url){
+            const safe=typeof url==='string'?validateURL(url,w.location.href,item.rid):null;
+            if(safe)captured.add(safe);else rejected=true;
+            return null;
+          };
+          w.open=intercept;
+          if(w.open!==intercept)throw Error('浏览器不允许接收OA原始打开地址');
+          restores.push(()=>{if(w.open===intercept)w.open=old;});
+        }
+        try{fn.apply(owner,call.args);}catch{}
+      }finally{for(const restore of restores.reverse())restore();}
+      if(rejected)throw Error('OA打开地址未通过同站点、单据ID及只读校验');
+      if(captured.size>1)throw Error('OA返回多个不同详情地址，不能自动选择');
+      return captured.size===1?[...captured][0]:null;
     }
     function scan() {
       const lists=docs(window).filter(({d})=>listPath.test(d.location.pathname));
@@ -1233,7 +1275,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.9（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.10（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1266,7 +1308,9 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         let frame=null,status='未核验',detail=item.reason||'未找到可验证的详情链接';
         try {
           if(item.url) {
-            const url=validateURL(item.url,location.href,item.rid);
+            const native=nativeDetailURL(item);
+            if(native)item.mode='OA列表原生打开入口（保留实际完整参数）';
+            const url=validateURL(native||item.url,location.href,item.rid);
             if(!url)throw Error('详情链接未通过同站点及单据ID验证');
             progress(report(items,results,started,false)+'\n\n正在页面内加载第 '+item.index+'/'+items.length+' 条发票详情…');
             frame=openFrame(url);
@@ -1624,7 +1668,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.9';
+    check.textContent = 'OA 发票定位 v0.7.10';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
