@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.12
+// @version      0.7.13
 // @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -252,7 +252,7 @@ function createAuditCore(pdfRules) {
   }
   function analyzeTables(tables) {
     const found = [];
-    let headerSeen = false, receivedSeen = false, incomplete = false;
+    let headerSeen = false, receivedSeen = false, incomplete = false, formatError = false;
     const fail = reason => ({ok:false, reason});
     tables.forEach((table, ti) => {
       const rows = table.rows || [];
@@ -267,15 +267,18 @@ function createAuditCore(pdfRules) {
           const next = rows[i] || [];
           if (rank(next[col]) >= 0) break;
           const amount = money(next[col]);
-          if (amount === null) continue;
+          if (amount === null) {
+            if(priority===0&&/[\u4e00-\u9fff]/.test(String(next[col]||'')))formatError=true;
+            continue;
+          }
           candidates.push({row:i, amount,
             total:/合计|总计/.test(next.slice(0,Math.min(2,col,next.length)).join(''))});
         }
         if (!candidates.length) { if (priority===0) incomplete=true; return; }
         const totals = candidates.filter(c => c.total);
-        let chosen, note;
+        let chosen, note, kind;
         if (totals.length === 1) {
-          chosen = totals[0]; note = '合计行';
+          chosen = totals[0]; note = '合计行'; kind = 'total';
           if (priority === 0) {
             const details = candidates.filter(c => !c.total);
             if (details.length) {
@@ -288,17 +291,36 @@ function createAuditCore(pdfRules) {
             }
           }
         } else if (!totals.length && candidates.length === 1) {
-          chosen=candidates[0]; note='唯一明细行';
-        } else if (!totals.length && candidates.length >= 2 && priority===0) {
+          chosen=candidates[0]; note='唯一明细行'; kind='detail';
+        } else if (!totals.length && candidates.length >= 2 && (priority===0 || priority===2)) {
           const amount=receivedSum(rows,ri,col,candidates);
-          if (amount === null) { incomplete=true; return; }
-          chosen={...candidates[0],amount}; note=candidates.length+'笔完整实收明细求和（无合计）';
+          if (amount === null) { if(priority===0)incomplete=true; return; }
+          chosen={...candidates[0],amount}; kind='sum';
+          note=candidates.length+'笔完整'+(priority===0?'实收服务费':'服务费')+'明细求和（无合计）';
         } else { if (priority===0) incomplete=true; return; }
         const formulaEvidence = (table.formulas || []).some(pos => pos.col === col && pos.row > ri && pos.row <= candidates[candidates.length-1].row);
-        found.push({priority, amount:chosen.amount, table:ti, sheet:table.name || String(ti+1), head:ri, row:chosen.row, col, note, formulaEvidence});
+        found.push({priority, amount:chosen.amount, table:ti, sheet:table.name || String(ti+1), head:ri, row:chosen.row,
+          end:kind==='sum'?candidates[candidates.length-1].row:chosen.row, kind, col, note, formulaEvidence});
       }));
     });
+    if(formatError)return {ok:false,code:'RECEIVED_FORMAT',reason:'实收服务费列包含汉字而非数字，格式错误，需人工修改'};
     if (receivedSeen && incomplete) return fail('实收服务费列存在缺失、断行或合计冲突，不能确认完整金额');
+    // Compare only corresponding values in one table/header block. Never
+    // compare a multi-row sum with a single line or an unrelated worksheet.
+    let gapPairs=0, formulaGap=false;
+    for(const received of found.filter(v=>v.priority===0)) {
+      for(const billed of found.filter(v=>v.priority===2||v.priority===3)) {
+        if(received.table!==billed.table || received.head!==billed.head ||
+            received.kind!==billed.kind || received.row!==billed.row || received.end!==billed.end)continue;
+        if(received.formulaEvidence||billed.formulaEvidence){formulaGap=true;continue;}
+        gapPairs++;
+        const difference=received.amount>=billed.amount?received.amount-billed.amount:billed.amount-received.amount;
+        if(difference>=100n)return {ok:false,code:'FEE_GAP',reason:'应收服务费/服务费与实收服务费差额大于等于1元，转人工核验；'+
+          '工作表「'+received.sheet+'」，'+(billed.priority===3?'应收服务费':'服务费')+'='+display(billed.amount)+
+          '，实收服务费='+display(received.amount)+'，绝对差额='+display(difference)+'元'};
+      }
+    }
+    if(formulaGap)return {ok:false,code:'FEE_GAP_UNCERTAIN',reason:'服务费差额依据包含Excel公式保存值，需复核后才能确认差额'};
     if (!found.length) return fail(headerSeen ? '发现金额表头，但金额无法唯一确定' : '未找到电脑端规则认可的服务费或开票金额列');
     const best=Math.min(...found.map(v=>v.priority));
     if (receivedSeen && best!==0) return fail('存在实收服务费表头但读取失败，不能改用其他列');
@@ -310,6 +332,7 @@ function createAuditCore(pdfRules) {
     // Cached formula values alone cannot establish a fresh calculation.
     if (accepted.some(v=>v.formulaEvidence)) return fail('金额依据包含Excel公式保存值，需在线预览复核，不能直接据此通过');
     return {ok:true,cents:winner.amount,amount:display(winner.amount),
+      gapEvidence:gapPairs?'已核对'+gapPairs+'组同表对应金额，绝对差额均小于1元':'未找到可可靠配对的应收/服务费与实收金额，未完成差额比较',
       source:'工作表「'+winner.sheet+'」，表头行'+(winner.head+1)+'，第'+(winner.col+1)+'列，'+winner.note};
   }
   function keyword(payer) {
@@ -443,8 +466,15 @@ function createAuditCore(pdfRules) {
           const pos=/^([A-Z]{1,3})(\d+)$/.exec(cell.getAttribute('r'));
           if(!pos||Number(pos[2])!==ri+1) throw Error('Excel单元格坐标异常');
           let col=0;for(const ch of pos[1]) col=col*26+ch.charCodeAt(0)-64;col--;
-          if(col>=256||occupied.has(ri+':'+col)) throw Error('Excel列范围或重复单元格异常');
-          occupied.add(ri+':'+col);while(rows[ri].length<=col) rows[ri].push('');
+          if(col>=16384)throw Error('Excel单元格超出XLSX列范围：'+pos[0]);
+          if(occupied.has(ri+':'+col))throw Error('Excel重复单元格坐标：'+pos[0]);
+          occupied.add(ri+':'+col);
+          if(col>=256){
+            const cellType=cell.getAttribute('t');
+            if(!cell.children.length&&!cell.textContent.trim()&&(!cellType||cellType==='n'))continue;
+            throw Error('Excel非空或公式单元格超出256列读取范围：'+pos[0]);
+          }
+          while(rows[ri].length<=col) rows[ri].push('');
           const type=cell.getAttribute('t'),value=elements(cell,'v')[0]?.textContent || '';
           let text='';
           if(type==='s') {if(!/^\d+$/.test(value)||Number(value)>=shared.length) throw Error('Excel共享文本索引异常');text=shared[Number(value)];}
@@ -1039,7 +1069,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.12（只读）'];
+    const lines=['OA 附件核验 v0.7.13（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1071,6 +1101,7 @@ function createAttachmentAudit(env) {
       lines.push('已读取可见工作表：'+tables.length);
       if(!result.ok)throw Error('Excel金额无法确认：'+result.reason);
       lines.push('Excel金额：'+result.amount+' 元','金额来源：'+result.source,
+        '服务费差额核验：'+result.gapEvidence,
         '金额核对：'+(result.cents===snap.amount?'一致':'不一致'));
       if(result.cents!==snap.amount)throw Error('OA金额与Excel金额不一致');
       if(getSnapshot().key!==snap.key)throw Error('核验结束时单据或材料发生变化');
@@ -1291,7 +1322,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.12（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.13（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1684,7 +1715,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.12';
+    check.textContent = 'OA 发票定位 v0.7.13';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
