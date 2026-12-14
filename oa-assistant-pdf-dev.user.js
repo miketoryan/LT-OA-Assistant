@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.11
+// @version      0.7.12
 // @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
@@ -1039,7 +1039,7 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.11（只读）'];
+    const lines=['OA 附件核验 v0.7.12（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
@@ -1106,7 +1106,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
   // Do not execute inline OA code or submit forms.
   const Batch = (() => {
     const listPath=/^\/workflow\/search\/WFSearchResult\.jsp$/i;
-    const detailPath=/^\/workflow\/request\/ManageRequestNoForm\.jsp$/i;
+    const detailPath=/^\/workflow\/request\/(?:ViewRequest|ManageRequestNoForm)\.jsp$/i;
     const formPath=/^\/workflow\/request\/ManageRequestNoFormIframe\.jsp$/i;
     const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
     const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -1148,7 +1148,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         try {
           const ts=lexer.tokens(raw);
           for(let i=0;i<ts.length;i++) {
-            if(ts[i].kind!=='literal'||typeof ts[i].value!=='string'||!/ManageRequestNoForm\.jsp/i.test(ts[i].value))continue;
+            if(ts[i].kind!=='literal'||typeof ts[i].value!=='string'||!/(?:ViewRequest|ManageRequestNoForm)\.jsp/i.test(ts[i].value))continue;
             try {
               const arg=lexer.expression(ts,i,new LocalMap());
               if(!ts[arg.end]||[',',')',';','}'].includes(ts[arg.end].value))accept(arg.value);
@@ -1291,7 +1291,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.11（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.12（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
         '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1684,7 +1684,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.11';
+    check.textContent = 'OA 发票定位 v0.7.12';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
