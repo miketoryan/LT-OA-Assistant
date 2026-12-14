@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.15
-// @description  保留只读核验；单独启动核验并批准时，仅对现有规则通过的单据填写同意并批准
+// @version      0.7.16
+// @description  修复签字意见提示字误判；仅对现有核验规则通过的单据填写同意并批准
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -1405,10 +1405,17 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
         await delay(400);
       }
       if(!editor)throw Error('签字意见编辑器未唯一确认，未点击批准');
-      const value=()=>norm(editor.tagName==='TEXTAREA'?editor.value:(editor.innerText||editor.textContent));
-      if(value()&&value()!=='同意')throw Error('签字意见已有其他内容，未覆盖、未点击批准');
+      const value=()=>norm(editor.tagName==='TEXTAREA'?editor.value:(editor.innerText||editor.textContent)).replace(/[\u200b-\u200d\ufeff]/g,'');
+      // OA may render “签字意见” as text inside the empty rich-text editor.
+      // Activate it first; only proceed if that hint actually disappears.
+      const before=value();
+      editor.focus();editor.click();
+      for(let i=0;i<5&&before==='签字意见'&&value()==='签字意见';i++)await delay(200);
+      const after=value();
+      if(after&&after!=='同意')throw Error((before==='签字意见'&&after==='签字意见'?
+        '点击后“签字意见”提示字仍未消失':'签字意见激活后仍有内容')+
+        '（激活前'+before.length+'字；激活后'+after.length+'字；是否为提示字：'+(after==='签字意见'?'是':'否')+'）；未覆盖、未点击批准');
       if(value()!=='同意'){
-        editor.focus();
         if(editor.tagName==='TEXTAREA'){
           editor.value='同意';editor.dispatchEvent(new Event('input',{bubbles:true}));editor.dispatchEvent(new Event('change',{bubbles:true}));
         }else{
@@ -1466,10 +1473,12 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
     function report(items,results,started,complete,reason='',submit=false) {
       const passed=results.filter(r=>r.status=== (submit?'已批准':'通过')).length;
       const manual=results.filter(r=>r.status==='待核实').length;
-      const missing=items.length-results.length+results.filter(r=>r.status==='未核验'||r.status==='提交状态待确认').length;
-      return ['OA '+(submit?'核验并批准':'批量核验')+' v0.7.15'+(submit?'':'（只读）'),'开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
-        '发现：'+items.length+'；'+(submit?'已批准':'通过')+'：'+passed+'；待核实：'+manual+'；未核验或提交待确认：'+missing,
-        '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),submit?
+      const unsubmitted=results.filter(r=>r.status==='通过未提交').length;
+      const uncertain=results.filter(r=>r.status==='提交状态待确认').length;
+      const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
+      return ['OA '+(submit?'核验并批准':'批量核验')+' v0.7.16'+(submit?'':'（只读）'),'开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+        '发现：'+items.length+'；'+(submit?'已批准':'通过')+'：'+passed+'；待核实：'+manual+(submit?'；通过未提交：'+unsubmitted+'；提交待确认：'+uncertain:'')+'；未核验：'+missing,
+        '本页扫描：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),submit?
           '仅按手机 v0.7.14 的通过规则自动批准；通过后写入“同意”并点击“批准”；提交状态不明立即停止，不重复点击；不核验邮箱。':
           '不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
@@ -1879,7 +1888,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.15';
+    check.textContent = 'OA 发票定位 v0.7.16';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
