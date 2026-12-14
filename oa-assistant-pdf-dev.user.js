@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LT OA 手机助手 · PDF 开发版
 // @namespace    oa-local-probe-pdf-dev
-// @version      0.7.8
-// @description  恢复 v0.7.1 批量详情入口；绑定合同首页并复用本地OCR，只读核验
+// @version      0.7.9
+// @description  合同名称不匹配留待人工并继续下一条；保留本地OCR，只读核验
 // @match        http://oa.gykghb.com/*
 // @match        https://oa.gykghb.com/*
 // @updateURL    https://raw.githubusercontent.com/miketoryan/LT-OA-Assistant/main/oa-assistant-pdf-dev.user.js
@@ -660,8 +660,6 @@ function createAttachmentAudit(env) {
     return {id,payer,amount,pdfs:pdfs.map(f=>f.name),pdfSources,excel:excel.name,source,key,d,w};
   }
   const getSnapshot=env.getSnapshot||snapshot;
-  // Development-only: force even a correctly named contract through PDF text.
-  const FORCE_PDF_BODY=true;
   const PDF_BASE='https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/';
   function bodyEvidence(payer,pages) {
     const normalize=v=>String(v||'').normalize('NFKC').replace(/[ \t\u00a0\u200b-\u200d\ufeff]/g,'');
@@ -1041,15 +1039,14 @@ function createAttachmentAudit(env) {
   }
   async function audit(onProgress=()=>{}) {
     let snap;
-    const lines=['OA 附件核验 v0.7.8（PDF开发版·只读）'];
+    const lines=['OA 附件核验 v0.7.9（只读）'];
     try {
       snap=getSnapshot();
       lines.push('单据ID：'+snap.id,'付款方：'+snap.payer,'OA开票金额：'+AuditCore.display(snap.amount)+' 元',
         'PDF：'+snap.pdfs.join(' / '),'Excel：'+snap.excel);
       const pdf=AuditCore.matchPdf(snap.payer,snap.pdfs);
       lines.push('实际文件名核验：'+(pdf.ok?'匹配；':'不匹配；')+pdf.reason);
-      if(FORCE_PDF_BODY)lines.push('开发测试：强制按文件名不匹配处理，必须执行本条PDF预览首页核验；不修改实际附件。');
-      let body=null;
+      if(!pdf.ok)throw Error('合同附件名称核验未通过，保留单据转人工；批量继续下一条，不自动使用OCR放行');
       if(!/\.xlsx$/i.test(snap.excel))throw Error('当前直接读取仅支持.xlsx，其他格式需在线预览核验');
       if(snap.source.urls.length!==1) {
         lines.push('Excel下载地址：'+(snap.source.urls.length?'存在多个不同文件地址，不能自动选择':'未找到可唯一绑定此附件的直接下载地址'),
@@ -1076,14 +1073,8 @@ function createAttachmentAudit(env) {
       lines.push('Excel金额：'+result.amount+' 元','金额来源：'+result.source,
         '金额核对：'+(result.cents===snap.amount?'一致':'不一致'));
       if(result.cents!==snap.amount)throw Error('OA金额与Excel金额不一致');
-      if(FORCE_PDF_BODY||!pdf.ok){
-        try{body=await bodyAudit(snap,t=>onProgress(lines.join('\n')+'\n'+t));}
-        catch(e){body={ok:false,reason:e.name==='AbortError'?'PDF下载超时':(e.message||'PDF正文识别异常')};}
-        lines.push('PDF正文核验：'+(body.ok?'通过；':'待核实；')+body.reason);
-        if(!body.ok)throw Error('PDF兜底核验未通过或未完成，不能判为通过；具体原因见上方报告');
-      }
       if(getSnapshot().key!==snap.key)throw Error('核验结束时单据或材料发生变化');
-      lines.push('核验结果：本次'+(body?'PDF正文':'合同文件名')+'与Excel金额检查通过。','审批状态：未填写意见、未提交审批。');
+      lines.push('核验结果：本次合同文件名与Excel金额检查通过。','审批状态：未填写意见、未提交审批。');
       return {ok:true,report:lines.join('\n')};
     } catch(e) {
       lines.push('核验结果：未通过或未完成；'+(e.name==='AbortError'?'附件读取超时':e.message),
@@ -1242,9 +1233,9 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       const passed=results.filter(r=>r.status==='通过').length;
       const manual=results.filter(r=>r.status==='待核实').length;
       const missing=items.length-results.length+results.filter(r=>r.status==='未核验').length;
-      return ['OA 批量核验 v0.7.8（PDF开发版·只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
+      return ['OA 批量核验 v0.7.9（只读）','开始时间：'+started,'范围：启动时当前已加载的待办结果页（未自动翻页）',
         '发现：'+items.length+'；通过：'+passed+'；待核实：'+manual+'；未核验：'+missing,
-        '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；开发测试强制PDF正文识别，不核验邮箱；PDF兜底使用本条预览首页文字层／本地OCR。',
+        '本页流程：'+(complete?'已结束':'未完成')+(reason?'；'+reason:''),'不填写审批意见，不提交审批；不核验邮箱；合同名称未通过则留待人工并继续下一条，保留手动首页OCR功能。',
         ...results.flatMap(r=>['','['+r.index+'/'+items.length+'] '+r.status+' | ID：'+(r.rid||'未知')+' | '+(r.time||'时间未确认'),r.title,r.detail]),
         ...items.slice(results.length).map(r=>'['+r.index+'/'+items.length+'] 未核验 | ID：'+(r.rid||'未知')+' | '+r.title)].join('\n');
     }
@@ -1633,7 +1624,7 @@ const AttachmentAudit=createAttachmentAudit({allowed,norm,pageText,AuditCore,mak
       button.type = 'button';
       button.style.cssText = 'font:16px system-ui;min-height:40px;margin:3px;padding:5px 8px;touch-action:manipulation';
     }
-    check.textContent = 'OA 发票定位 v0.7.1 PDF测试';
+    check.textContent = 'OA 发票定位 v0.7.9';
     toggle.textContent = '展开结果';
     const output = document.createElement('textarea');
     output.readOnly = true;
